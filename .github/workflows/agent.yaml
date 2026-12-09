@@ -86,7 +86,7 @@ jobs:
       - name: Run Agent
         # Pinned to the revision main pointed at when this was written.
         # yamllint disable-line rule:line-length rule:comments
-        uses: dobbyphus/action@7673b541ac94fec539cf474ab5b7dd23c78d19b1  # main
+        uses: dobbyphus/action@b35f1de6983c322c57e896990864a80d2ca86598  # main
         with:
           bot_name: dobbyphus
           auth_json: ${{ secrets.COPILOT_AUTH_JSON }}
