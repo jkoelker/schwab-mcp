@@ -164,6 +164,36 @@ bound target order.
 
 *(See full tool list in `src/schwab_mcp/tools/`)*
 
+### Options Expected Move
+
+Pass `expiration_date` as `YYYY-MM-DD` to `expected_move` to request an
+exact expiry. If Schwab returns no eligible call and put for that expiry,
+the tool returns an error. Without a date, it chooses the eligible pair
+closest to the underlying across returned expirations, breaking strike
+distance ties by earlier expiration and then lower strike. The call and put
+share a strike and expiry. The tool skips flagged nonstandard contracts,
+conflicting contract details, crossed quotes, and unavailable premiums.
+`interval` controls only the fallback underlying price-history request.
+
+The response includes the selected expiry, strike, and contract symbols when
+available. `days_to_expiration` is the calendar-day difference from `as_of_date`
+in US Eastern time. Each premium reports its source. The tool prefers the
+mark, then the bid-ask midpoint, then a last trade or previous close. It
+reports provider timestamps when available and flags delayed quotes, timestamps
+older than 15 minutes, and spreads wider than 25% of the midpoint. A recent
+timestamp is only an indication of quote age. With both premiums and the
+underlying supplied, the calculation uses those values directly. Manual prices
+and any associated expiry are identified as unverified. When only one premium
+is manual, the chain identifies the fetched leg while the manual leg remains
+unverified.
+
+`expected_move` is the raw call-plus-put premium. `adjusted_move` multiplies
+it by `multiplier` (default `0.85`). The 1x and 2x boundaries are multiples of
+that adjusted amount around the underlying price. They are heuristic ranges
+with no calibrated probability of coverage. Despite their names, the existing
+`expected_move_percent` and `adjusted_move_percent` fields are ratios, so
+`0.02` means 2%.
+
 ## Development
 
 To contribute to this project:

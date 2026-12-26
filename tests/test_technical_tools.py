@@ -1,3 +1,4 @@
+import datetime
 import logging
 import math
 from types import SimpleNamespace
@@ -676,6 +677,178 @@ def test_expected_move_fetches_atm_from_option_chain(monkeypatch, dummy_ctx):
     assert result["interval"] == "1d"
 
 
+def _mock_option_chain(monkeypatch: pytest.MonkeyPatch, chain: dict[str, Any]) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    async def fake_call(func: Any, symbol: str, **kwargs: Any) -> dict[str, Any]:
+        captured.update(symbol=symbol, **kwargs)
+        return chain
+
+    monkeypatch.setattr(volatility, "call", fake_call)
+    return captured
+
+
+def test_expected_move_targets_exact_expiry_and_reports_quote_basis(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    expiry = datetime.date(2035, 1, 19)
+    chain = {
+        "underlyingPrice": 100,
+        "isDelayed": True,
+        "callExpDateMap": {
+            "2035-01-12:7": {"100.0": [{"mark": 1}]},
+            "2035-01-19:14": {"101.0": [{"symbol": "JAN19-C", "mark": 6, "bid": 4, "ask": 8}]},
+        },
+        "putExpDateMap": {
+            "2035-01-12:7": {"100.0": [{"mark": 2}]},
+            "2035-01-19:15": {
+                "101": [{"symbol": "JAN19-P", "bid": 3.8, "ask": 4.2, "quoteTime": "2024-12-24T18:00:00Z"}]
+            },
+        },
+    }
+    kwargs = _mock_option_chain(monkeypatch, chain)
+
+    result = run_tool(volatility.expected_move(dummy_ctx, "HOOD", expiration_date=expiry.isoformat()))
+
+    assert kwargs["from_date"] == kwargs["to_date"] == expiry
+    assert result["expiration_date"] == expiry.isoformat()
+    assert result["expiration_source"] == "option_chain"
+    assert result["days_to_expiration"] == (expiry - datetime.date.fromisoformat(result["as_of_date"])).days
+    assert result["underlying_source"] == "option_chain"
+    assert result["strike"] == 101
+    assert result["premium_basis"] == "option_chain"
+    assert result["call_quote"]["symbol"] == "JAN19-C"
+    assert result["put_quote"]["symbol"] == "JAN19-P"
+    assert result["call_quote"]["source"] == "mark"
+    assert result["call_quote"]["freshness"] == "delayed"
+    assert any("spread" in warning for warning in result["call_quote"]["warnings"])
+    assert result["put_quote"]["source"] == "midpoint"
+    assert result["put_quote"]["timestamp"] == "2024-12-24T18:00:00+00:00"
+    assert result["put_quote"]["freshness"] == "stale"
+    assert result["put_quote"]["age_seconds"] > 900
+    assert result["method"] == "straddle_heuristic"
+    assert result["expected_move"] == 10
+    assert result["expected_move_percent"] == 0.1
+    assert result["adjusted_move"] == 8.5
+    assert result["boundaries"] == {"upper_1x": 108.5, "lower_1x": 91.5, "upper_2x": 117, "lower_2x": 83}
+
+
+def test_expected_move_rejects_missing_requested_expiry_without_falling_back(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    chain = {
+        "callExpDateMap": {"2035-01-12:7": {"100": [{"mark": 1}]}},
+        "putExpDateMap": {"2035-01-12:7": {"100": [{"mark": 2}]}},
+    }
+    _mock_option_chain(monkeypatch, chain)
+    # No price-history mock. A missing expiration must fail before trying that endpoint.
+    with pytest.raises(ValueError, match="for expiration 2035-01-19"):
+        run(volatility.expected_move(dummy_ctx, "HOOD", expiration_date="2035-01-19"))
+
+
+@pytest.mark.parametrize("expiry", ["2035-1-19", "2035-02-30", "2035-01-19T00:00:00"])
+def test_expected_move_validates_iso_expiration_before_fetch(dummy_ctx: SchwabContext, expiry: str) -> None:
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        run(volatility.expected_move(dummy_ctx, "HOOD", expiration_date=expiry))
+
+
+def test_expected_move_skips_unsuitable_contracts_and_breaks_strike_ties(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    valid_call = {"symbol": "C99", "mark": 2, "optionRoot": "HOOD", "multiplier": 100}
+    valid_put = {"symbol": "P99", "mark": 3, "optionRoot": "HOOD", "multiplier": 100}
+    dates = {
+        "2035-01-19:14": {"99": [valid_call]},
+        "2035-01-12:7": {
+            "101": [{"mark": 4}],
+            "100": [{"mark": 1, "bid": 3, "ask": 2}],
+            "99": [
+                {**valid_call, "symbol": "ADJUSTED", "nonStandard": True},
+                {**valid_call, "symbol": "BAD-DELIVERABLE", "optionRoot": "OTHER"},
+                {**valid_call, "symbol": "BAD-UNDERLYING", "underlyingSymbol": "OTHER"},
+                {**valid_call, "symbol": "BAD-MULTIPLIER", "multiplier": 10},
+                {**valid_call, "symbol": "BAD-STRIKE", "strikePrice": 98},
+                {**valid_call, "symbol": "BAD-EXPIRY", "expirationDate": "2035-01-19"},
+                {**valid_call, "symbol": "BAD-SIDE", "putCall": "PUT"},
+                valid_call,
+            ],
+        },
+    }
+    kwargs = _mock_option_chain(
+        monkeypatch,
+        {
+            "underlyingPrice": 100,
+            "callExpDateMap": dates,
+            "putExpDateMap": {
+                "2035-01-19:14": {"99": [valid_put]},
+                "2035-01-12:7": {"101": [{"mark": 5}], "100": [{"mark": 1}], "99": [valid_put]},
+            },
+        },
+    )
+
+    result = run_tool(volatility.expected_move(dummy_ctx, "HOOD"))
+
+    assert "from_date" not in kwargs
+    assert result["expiration_date"] == "2035-01-12"
+    assert result["strike"] == 99
+    assert result["call_quote"]["symbol"] == "C99"
+    assert result["put_quote"]["symbol"] == "P99"
+    assert result["call_quote"]["freshness"] == "unknown"
+
+
+def test_expected_move_labels_mixed_premiums_as_unverified(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    _mock_option_chain(
+        monkeypatch,
+        {
+            "underlyingPrice": 100,
+            "callExpDateMap": {"2035-01-19:14": {"100": [{"symbol": "CALL"}]}},
+            "putExpDateMap": {"2035-01-19:14": {"100": [{"symbol": "PUT", "last": 2}]}},
+        },
+    )
+    result = run_tool(volatility.expected_move(dummy_ctx, "HOOD", call_price=3, expiration_date="2035-01-19"))
+
+    assert result["expected_move"] == 5
+    assert result["premium_basis"] == "mixed_unverified"
+    assert result["call_quote"] == {"source": "manual", "freshness": "unverified"}
+    assert result["put_quote"]["source"] == "last"
+    assert result["put_quote"]["symbol"] == "PUT"
+    assert result["warnings"]
+
+
+@pytest.mark.parametrize("bad_quote", [{"mark": "inf"}, {"bid": 3, "ask": 2, "mark": 2.5}, {"mini": True}])
+def test_expected_move_rejects_requested_expiry_with_no_usable_pair(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext, bad_quote: dict[str, Any]
+) -> None:
+    _mock_option_chain(
+        monkeypatch,
+        {
+            "underlyingPrice": 100,
+            "callExpDateMap": {"2035-01-19:14": {"100": [bad_quote]}},
+            "putExpDateMap": {"2035-01-19:14": {"100": [{"mark": 2}]}},
+        },
+    )
+    with pytest.raises(ValueError, match="usable premiums for expiration 2035-01-19"):
+        run(volatility.expected_move(dummy_ctx, "HOOD", expiration_date="2035-01-19"))
+
+
+@pytest.mark.parametrize("field", ["call_price", "put_price", "underlying_price", "multiplier"])
+def test_expected_move_rejects_nonfinite_manual_inputs(dummy_ctx: SchwabContext, field: str) -> None:
+    params = {"call_price": 1.0, "put_price": 2.0, "underlying_price": 100.0, "multiplier": 0.85, field: float("inf")}
+    with pytest.raises(ValueError, match=rf"{field} must be positive and finite"):
+        run(
+            volatility.expected_move(
+                dummy_ctx,
+                "HOOD",
+                call_price=params["call_price"],
+                put_price=params["put_price"],
+                underlying_price=params["underlying_price"],
+                multiplier=params["multiplier"],
+            )
+        )
+
+
 def test_expected_move_falls_back_to_price_history(monkeypatch, dummy_ctx, price_data):
     frame, metadata = price_data
 
@@ -717,6 +890,8 @@ def test_expected_move_falls_back_to_price_history(monkeypatch, dummy_ctx, price
     assert result["adjusted_move"] == pytest.approx(2.2 * 0.85)
     assert result["boundaries"]["upper_1x"] == pytest.approx(15.0 + 2.2 * 0.85)
     assert result["interval"] == metadata["interval"]
+    assert result["underlying_source"] == "price_history_close"
+    assert result["underlying_timestamp"] == "2024-01-06T00:00:00+00:00"
 
 
 def test_expected_move_validates_prices(dummy_ctx):
@@ -762,6 +937,7 @@ def test_expected_move_uses_provided_premiums(monkeypatch, dummy_ctx):
             call_price=1.5,
             put_price=1.2,
             underlying_price=100.0,
+            expiration_date="2035-01-19",
         )
     )
 
@@ -770,6 +946,10 @@ def test_expected_move_uses_provided_premiums(monkeypatch, dummy_ctx):
     assert result["expected_move_percent"] == pytest.approx(0.027)
     assert result["adjusted_move_percent"] == pytest.approx(0.027 * 0.85)
     assert result["interval"] == "1d"
+    assert result["premium_basis"] == "manual_unverified"
+    assert result["expiration_source"] == "manual"
+    assert result["expiration_date"] == "2035-01-19"
+    assert result["strike"] is None
 
 
 def test_expected_move_honors_custom_multiplier(monkeypatch, dummy_ctx):
@@ -1426,7 +1606,7 @@ def test_historical_volatility_close_to_close_raises_on_insufficient_returns(mon
 
 
 def test_expected_move_raises_on_non_positive_put_price(dummy_ctx):
-    with pytest.raises(ValueError, match="put_price must be a positive"):
+    with pytest.raises(ValueError, match="put_price must be positive"):
         run(
             volatility.expected_move(
                 dummy_ctx,
@@ -1493,7 +1673,7 @@ def test_expected_move_raises_when_chain_response_bad_type(monkeypatch, dummy_ct
 
 
 def test_expected_move_selects_closer_strike_when_multiple(monkeypatch, dummy_ctx):
-    """_select_atm_contracts picks the strike nearest the underlying price."""
+    """The default selection uses the strike nearest the underlying price."""
     chain_payload = {
         "underlyingPrice": 100.0,
         "callExpDateMap": {
@@ -1529,7 +1709,7 @@ def test_expected_move_selects_closer_strike_when_multiple(monkeypatch, dummy_ct
 def test_option_price_falls_back_to_last_price():
     """_option_price uses last/lastPrice/closePrice when mark/bid+ask absent."""
     contract = {"last": 1.75}
-    assert volatility._option_price(contract) == pytest.approx(1.75)
+    assert volatility._option_price(contract) == (1.75, "last")
 
 
 def test_option_price_raises_when_no_price_available():
@@ -1537,10 +1717,10 @@ def test_option_price_raises_when_no_price_available():
         volatility._option_price({})
 
 
-def test_is_positive_number_returns_false_for_bad_value():
-    assert volatility._is_positive_number("not-a-number") is False
-    assert volatility._is_positive_number(None) is False
-    assert volatility._is_positive_number(-1.0) is False
+def test_positive_number_rejects_bad_values():
+    assert volatility._positive_number("not-a-number") is None
+    assert volatility._positive_number(None) is None
+    assert volatility._positive_number(-1.0) is None
 
 
 def test_expected_move_raises_when_atm_strike_has_no_matching_put(monkeypatch, dummy_ctx):
