@@ -440,6 +440,7 @@ async def fetch_price_frame(
     start: str | None = None,
     end: str | None = None,
     bars: int | None = None,
+    extended_hours: bool | None = None,
     minimum_bars: int | None = None,
     required_columns: tuple[str, ...] = (),
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -462,6 +463,7 @@ async def fetch_price_frame(
         starts = iter((explicit_start,))
 
     fetcher = getattr(ctx.price_history, config.method_name)
+    session_kwargs: dict[str, Any] = {} if extended_hours is None else {"need_extended_hours_data": extended_hours}
     best_frame = pd.DataFrame()
     best_start = explicit_start
     best_symbol = symbol
@@ -474,6 +476,7 @@ async def fetch_price_frame(
             symbol,
             start_datetime=start_dt,
             end_datetime=data_end if automatic else end_dt,
+            **session_kwargs,
         )
         if not isinstance(response, Mapping):
             raise TypeError("Unexpected response type for price history payload")

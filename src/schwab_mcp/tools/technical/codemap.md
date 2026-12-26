@@ -31,6 +31,10 @@ move helpers.
   directly because the pinned `pandas_ta_classic` versions do not expose a
   compatible pivot-point function. Volatility tools use pandas/numpy math for
   domain-specific statistics and compact summaries.
+- `historical_volatility()` estimates variation per bar and scales it by interval.
+  Its intraday fetch opts out of extended hours through `fetch_price_frame()`;
+  return-based methods use only consecutive regular-session bars. The response
+  includes the per-bar estimate, session convention, and effective annualization.
 
 ## Flow
 
