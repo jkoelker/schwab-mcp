@@ -343,6 +343,7 @@ async def fetch_price_frame(
     start: str | None = None,
     end: str | None = None,
     bars: int | None = None,
+    extended_hours: bool | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fetch OHLCV data for the requested interval and return a pandas DataFrame."""
     interval_key = normalize_interval(interval)
@@ -352,11 +353,13 @@ async def fetch_price_frame(
     start_dt = _parse_timestamp(start) or _default_start(end=end_dt, interval=config, bars=bars)
 
     fetcher = getattr(ctx.price_history, config.method_name)
+    session_kwargs: dict[str, Any] = {} if extended_hours is None else {"need_extended_hours_data": extended_hours}
     response: JSONType = await call(
         fetcher,
         symbol,
         start_datetime=start_dt,
         end_datetime=end_dt,
+        **session_kwargs,
     )
     if not isinstance(response, Mapping):
         raise TypeError("Unexpected response type for price history payload")
