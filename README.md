@@ -208,6 +208,23 @@ for annualized fields and the regime. Daily, weekly, and monthly conversions
 still use the interval's session convention. These horizons are approximations
 based on historical data.
 
+`percentile_lookback` sets a separate reference window for the realized
+volatility percentile and the annualized min, max, and mean. It counts valid
+rolling volatility estimates, including the latest one. The default is 252
+estimates for daily bars, 52 for weekly bars, and five nominal regular sessions
+of bars for intraday data (390 estimates for 5-minute bars). Those are observation
+counts, so gaps can make the reference span more calendar time. The rank is the
+percentage of reference values strictly below the latest estimate. Ties,
+including the latest estimate itself, count in the sample size only.
+
+The server budgets additional history for the reference when fetching an
+automatic range. An explicit `start` keeps the requested range fixed, and an
+explicit `bars` sets the automatic candle target. `percentile_reference`
+reports the requested and actual observation counts, the timestamps of the
+first and last estimates used, and a warning if the sample is short. This rank
+describes historical price variation. An implied-volatility rank would require
+a separate history of options-implied volatility.
+
 ## Development
 
 To contribute to this project:

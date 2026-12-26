@@ -20,7 +20,6 @@ from .base import (
     Interval,
     StartTime,
     Symbol,
-    compute_window,
     ensure_columns,
     fetch_price_frame,
     history_details,
@@ -33,6 +32,7 @@ _WEEK_DAYS = 5
 _MONTH_DAYS = 21
 _YEAR_DAYS = 252
 _YEAR_WEEKS = 52
+_INTRADAY_REFERENCE_SESSIONS = 5
 _REGULAR_OPEN = 9 * 60 + 30
 _REGULAR_CLOSE = 16 * 60
 
@@ -89,10 +89,7 @@ async def historical_volatility(
     end: EndTime = None,
     bars: Annotated[
         int | None,
-        (
-            "Override the number of candles fetched. Defaults to fetching a padded "
-            "window sized for the requested period."
-        ),
+        "Optional automatic candle target. A smaller target can leave the percentile reference incomplete.",
     ] = None,
     annualize_factor: Annotated[
         int | None,
@@ -103,16 +100,25 @@ async def historical_volatility(
         str,
         "Volatility method: close_to_close (default), log_returns, or parkinson.",
     ] = "close_to_close",
+    percentile_lookback: Annotated[
+        int | None,
+        "Recent realized-volatility observations used for rank and historical min/max/mean, including the latest. "
+        "Defaults to 252 daily observations, 52 weekly observations, or five nominal regular sessions of intraday bars.",
+    ] = None,
 ) -> JSONType:
     """Estimate historical volatility by bar interval using square-root-of-time scaling.
 
     Values are percentage points. Intraday estimates use regular-session bars
     and exclude returns across gaps. The horizons are historical approximations.
+    The percentile is the share of the reference sample strictly below the
+    latest realized volatility. The reference includes the latest observation.
     """
     if period <= 1:
         raise ValueError("period must be greater than 1")
     if bars is not None and (type(bars) is not int or bars <= 0):
         raise ValueError("bars must be a positive integer")
+    if percentile_lookback is not None and (type(percentile_lookback) is not int or percentile_lookback <= 0):
+        raise ValueError("percentile_lookback must be a positive integer")
     if annualize_factor is not None and (type(annualize_factor) is not int or annualize_factor <= 0):
         raise ValueError("annualize_factor must be positive and an integer")
 
@@ -126,20 +132,31 @@ async def historical_volatility(
     if bar_minutes is not None:
         bars_per_day = (_REGULAR_CLOSE - _REGULAR_OPEN) / bar_minutes
         default_annualize_factor = int(_YEAR_DAYS * bars_per_day)
+        default_lookback = _INTRADAY_REFERENCE_SESSIONS * int(bars_per_day)
         session_basis = "US equity regular session, 390 minutes per full day, 252 sessions per year"
     elif interval_key == "1w":
         bars_per_day = 1 / _WEEK_DAYS
         default_annualize_factor = _YEAR_WEEKS
+        default_lookback = _YEAR_WEEKS
         session_basis = "52 weekly bars per year, 5 trading days per week"
     else:
         bars_per_day = 1.0
         default_annualize_factor = _YEAR_DAYS
+        default_lookback = _YEAR_DAYS
         session_basis = "252 daily bars per year"
     effective_factor = annualize_factor if annualize_factor is not None else default_annualize_factor
+    lookback = percentile_lookback if percentile_lookback is not None else default_lookback
 
     required_points = period + 1 if method_key != "parkinson" else period
-    window = bars if bars is not None else compute_window(period, multiplier=2, min_padding=10)
-    window = max(window, required_points)
+    if bars is not None:
+        window = max(bars, required_points)
+    else:
+        window = required_points + lookback - 1
+        if bar_minutes is not None and method_key != "parkinson":
+            # Consecutive returns within each full session use one extra candle.
+            returns_needed = window - 1
+            returns_per_session = int(bars_per_day) - 1
+            window += (returns_needed - 1) // returns_per_session
 
     frame, metadata = await fetch_price_frame(
         ctx,
@@ -200,10 +217,22 @@ async def historical_volatility(
     bar_vol = float(vol_series.iloc[-1])
     bar_vol_pct = bar_vol * 100.0
     annualized_vol_pct = bar_vol * math.sqrt(effective_factor) * 100.0
-    scaled = vol_series * math.sqrt(effective_factor) * 100.0
+    reference = vol_series.tail(lookback)
+    scaled = reference * math.sqrt(effective_factor) * 100.0
 
     # Scaling every observation by the same positive factor preserves its rank.
-    percentile_rank = _compute_percentile(vol_series, bar_vol)
+    percentile_rank = _compute_percentile(reference, bar_vol)
+    observed = len(reference)
+    reference_start, reference_end = reference.index[0], reference.index[-1]
+    reference_details = {
+        "kind": "realized_volatility",
+        "lookback": lookback,
+        "observations": observed,
+        "start": reference_start.isoformat() if isinstance(reference_start, _dt.datetime) else None,
+        "end": reference_end.isoformat() if isinstance(reference_end, _dt.datetime) else None,
+    }
+    if observed < lookback:
+        reference_details["warning"] = f"Percentile reference is incomplete: {observed} of {lookback} observations."
 
     return {
         "symbol": metadata["symbol"],
@@ -222,6 +251,7 @@ async def historical_volatility(
         "monthly_vol": _round(bar_vol_pct * math.sqrt(_MONTH_DAYS * bars_per_day)),
         "annualized_vol": _round(annualized_vol_pct),
         "percentile_rank": _round(percentile_rank, 1),
+        "percentile_reference": reference_details,
         "regime": _volatility_regime(annualized_vol_pct),
         "min_vol": _round(float(scaled.min())),
         "max_vol": _round(float(scaled.max())),

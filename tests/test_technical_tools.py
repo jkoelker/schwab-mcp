@@ -584,6 +584,72 @@ def test_historical_volatility_scales_weekly_bars(
     assert result["max_vol"] == result["annualized_vol"]
     assert result["mean_vol"] == round((first_bar_vol_pct + latest_bar_vol_pct) / 2 * annual_scale, 2)
     assert result["percentile_rank"] == 50.0
+    assert result["percentile_reference"]["lookback"] == 52
+
+
+def test_historical_volatility_reference_window_controls_rank_and_summary(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    # The two-return estimates in units of 1/sqrt(2) are 3, 3, 0, 0, 1, 1.
+    index = pd.date_range("2024-01-02", periods=8, freq="B", tz="UTC")
+    frame = pd.DataFrame({"close": [100, 100, 400, 400, 400, 400, 800, 800]}, index=index)
+    metadata = {"symbol": "HOOD", "interval": "1d", "start": None, "end": None, "candles_returned": len(frame)}
+    _patch_price_frame(monkeypatch, volatility, frame, metadata)
+
+    long = run_tool(
+        volatility.historical_volatility(dummy_ctx, "HOOD", period=2, percentile_lookback=6, annualize_factor=1)
+    )
+    short = run_tool(
+        volatility.historical_volatility(dummy_ctx, "HOOD", period=2, percentile_lookback=2, annualize_factor=1)
+    )
+
+    latest_pct = 100 / math.sqrt(2)
+    assert long["period"] == short["period"] == 2
+    assert long["daily_vol"] == short["daily_vol"] == round(latest_pct, 2)
+    assert long["percentile_rank"] == 33.3  # Two estimates below the latest, including neither tie.
+    assert short["percentile_rank"] == 0.0  # Latest and one equal prior estimate.
+    assert long["min_vol"] == 0.0
+    assert long["max_vol"] == round(3 * latest_pct, 2)
+    assert long["mean_vol"] == round(4 / 3 * latest_pct, 2)
+    assert short["min_vol"] == short["max_vol"] == short["mean_vol"] == round(latest_pct, 2)
+    assert long["percentile_reference"] == {
+        "kind": "realized_volatility",
+        "lookback": 6,
+        "observations": 6,
+        "start": "2024-01-04T00:00:00+00:00",
+        "end": "2024-01-11T00:00:00+00:00",
+    }
+    assert short["percentile_reference"]["start"] == "2024-01-10T00:00:00+00:00"
+
+
+def test_historical_volatility_reports_short_reference_with_explicit_history(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext, price_data: tuple[pd.DataFrame, dict[str, Any]]
+) -> None:
+    frame, metadata = price_data
+
+    async def fake_fetch(ctx: SchwabContext, symbol: str, **kwargs: Any) -> tuple[pd.DataFrame, dict[str, Any]]:
+        assert kwargs["bars"] == 6
+        assert kwargs["start"] == "2024-01-01"
+        return frame, metadata
+
+    monkeypatch.setattr(volatility, "fetch_price_frame", fake_fetch)
+    result = run_tool(
+        volatility.historical_volatility(
+            dummy_ctx, "HOOD", period=3, bars=6, start="2024-01-01", percentile_lookback=10
+        )
+    )
+    reference = result["percentile_reference"]
+    assert reference["lookback"] == 10
+    assert reference["observations"] == 3
+    assert reference["start"] == "2024-01-04T00:00:00+00:00"
+    assert reference["end"] == "2024-01-06T00:00:00+00:00"
+    assert "3 of 10" in reference["warning"]
+
+
+@pytest.mark.parametrize("lookback", [0, -1])
+def test_historical_volatility_rejects_invalid_reference_lookback(dummy_ctx: SchwabContext, lookback: int) -> None:
+    with pytest.raises(ValueError, match="percentile_lookback must be a positive integer"):
+        run(volatility.historical_volatility(dummy_ctx, "HOOD", percentile_lookback=lookback))
 
 
 @pytest.mark.parametrize("method", ["close_to_close", "log_returns"])
@@ -621,6 +687,10 @@ def test_historical_volatility_scales_intraday_and_excludes_gaps(monkeypatch: py
     assert result["annualize_factor"] == 78 * 252
     assert result["annualized_vol"] == round(bar_vol_pct * math.sqrt(78 * 252), 2)
     assert "390 minutes" in result["session_basis"]
+    assert result["history"]["target_bars"] == 397
+    assert result["percentile_reference"]["lookback"] == 390
+    assert result["percentile_reference"]["observations"] == 1
+    assert "1 of 390" in result["percentile_reference"]["warning"]
 
 
 def test_historical_volatility_rejects_out_of_session_intraday_bars(

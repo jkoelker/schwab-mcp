@@ -35,6 +35,9 @@ move helpers.
   Its intraday fetch opts out of extended hours through `fetch_price_frame()`;
   return-based methods use only consecutive regular-session bars. The response
   includes the per-bar estimate, session convention, and effective annualization.
+  A separate lookback budgets history for the realized-volatility percentile
+  and annualized summary statistics. It reports the actual reference sample and
+  flags shortfalls.
 
 ## Flow
 

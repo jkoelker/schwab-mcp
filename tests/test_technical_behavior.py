@@ -8,7 +8,7 @@ import httpx
 import pytest
 from conftest import make_ctx, run
 
-from schwab_mcp.tools.technical import moving_average, trend
+from schwab_mcp.tools.technical import moving_average, trend, volatility
 
 
 def test_moving_average_normalizes_candles_and_returns_real_indicator_values() -> None:
@@ -204,6 +204,27 @@ def test_moving_average_widens_daily_history_for_requested_points() -> None:
     assert result["history"]["returned_points"] == result["history"]["requested_points"] == 30
     assert "warnings" not in result["history"]
     assert result["values"][-1]["sma_5"] == pytest.approx(sum(row["close"] for row in candles[-5:]) / 5, abs=1e-6)
+
+
+def test_historical_volatility_automatically_fetches_daily_reference_history() -> None:
+    first = datetime.date(2024, 1, 1)
+    dates = [first + datetime.timedelta(days=offset) for offset in range(425)]
+    candles = [
+        _candle(f"{date}T00:00:00+00:00", 100 + offset / 10 + math.sin(offset))
+        for offset, date in enumerate(dates)
+        if date.weekday() < 5
+    ]
+    client = _RangeHistoryClient(candles)
+    result = run(volatility.historical_volatility(make_ctx(client), "MSFT", end="2025-03-01T02:00:00+00:00"))
+
+    assert isinstance(result, dict)
+    assert result["period"] == 20
+    assert result["history"]["minimum_bars"] == 21
+    assert result["history"]["target_bars"] == 272
+    reference = result["percentile_reference"]
+    assert reference["lookback"] == reference["observations"] == 252
+    assert reference["end"] == "2025-02-28T00:00:00+00:00"
+    assert "warning" not in reference
 
 
 def test_moving_average_widens_intraday_history_across_market_closures() -> None:
