@@ -59,7 +59,8 @@ async def moving_average(
         interval=interval,
         start=start,
         end=end,
-        bars=compute_window(length, multiplier=2, min_padding=10),
+        bars=compute_window(length, multiplier=6, min_padding=10),
+        minimum_bars=length,
         points=points,
         extra_metadata={"length": length},
     )

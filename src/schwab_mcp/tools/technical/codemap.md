@@ -39,16 +39,19 @@ move helpers.
 2. `technical.register()` logs a warning (install `schwab-mcp[ta]`) and returns
    if `pandas_ta_classic` is not installed; otherwise it imports `moving_average`, `momentum`, `trend`,
    `overlays`, and `volatility`, then calls each module's `register()`.
-3. An indicator invocation validates local parameters and computes a padded bar
-   window with `compute_window()` or tool-specific sizing.
+3. An indicator invocation sets a minimum bar count and warm-up target,
+   budgeting additional history for the requested output rows.
 4. `fetch_price_frame()` maps intervals (`1m`, `5m`, `10m`, `15m`, `30m`, `1d`,
    `1w`) to the matching `ctx.price_history` convenience method, calls it through
    `call()`, converts the returned `candles` list into a time-indexed OHLCV
-   DataFrame, and records fetch metadata.
-5. The indicator function computes one or more pandas Series, null warm-up rows
+   DataFrame, and counts usable indicator inputs. Automatic ranges widen within
+   per-interval caps and discard forming candles. Explicit ranges are fetched
+   once and bounded to the caller's dates.
+5. The indicator function computes one or more pandas Series, incomplete rows
    are dropped, and `series_to_json()`/`frame_to_json()` returns only recent rows
    (default up to three, controlled by `points`) with ISO UTC timestamps and
-   rounded numeric values.
+   rounded numeric values. The response warns when available history falls
+   short of the warm-up or output target.
 
 ## Integration
 

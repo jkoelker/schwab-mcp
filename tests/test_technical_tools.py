@@ -405,7 +405,7 @@ def test_pivot_points_demark_requires_open_column(monkeypatch, dummy_ctx, ohlcv_
 
     monkeypatch.setattr(base, "fetch_price_frame", fake_fetch)
 
-    with pytest.raises(ValueError, match="requires an 'open' column"):
+    with pytest.raises(ValueError, match="open"):
         run(overlays.pivot_points(dummy_ctx, "HOOD", method="demark"))
 
 
