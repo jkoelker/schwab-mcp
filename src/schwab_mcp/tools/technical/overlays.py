@@ -13,7 +13,6 @@ from schwab_mcp.tools._registration import register_tool
 from schwab_mcp.tools.utils import JSONType
 
 from .base import (
-    DEFAULT_POINTS,
     EndTime,
     Interval,
     Points,
@@ -21,10 +20,12 @@ from .base import (
     Symbol,
     compute_frame_indicator,
     compute_window,
-    ensure_columns,
     fetch_price_frame,
+    history_details,
     pandas_ta,
+    requested_points,
     series_to_json,
+    usable_price_rows,
 )
 
 __all__ = ["register"]
@@ -115,18 +116,24 @@ async def vwap(
     if length is not None and length <= 0:
         raise ValueError("length must be positive when provided")
 
-    bars = compute_window(length, multiplier=3, min_padding=20) if length else None
+    limit = requested_points(points)
+    bars = compute_window(length, multiplier=3, min_padding=20) if length else 1
+    columns = ("high", "low", "close", "volume")
 
-    frame, metadata = await fetch_price_frame(ctx, symbol, interval=interval, start=start, end=end, bars=bars)
+    frame, metadata = await fetch_price_frame(
+        ctx,
+        symbol,
+        interval=interval,
+        start=start,
+        end=end,
+        bars=bars + limit - 1,
+        minimum_bars=1,
+        required_columns=columns,
+    )
 
-    ensure_columns(frame, ("high", "low", "close", "volume"))
-
-    volume = frame["volume"].astype(float)
-    positive_volume_mask = volume.notna() & (volume > 0)
-    if not positive_volume_mask.any():
+    frame = usable_price_rows(frame, columns)
+    if frame.empty:
         raise ValueError("Price history includes no positive volume, so VWAP cannot be computed.")
-
-    frame = frame.loc[positive_volume_mask].copy()
 
     vwap_series = pandas_ta.vwap(
         high=frame["high"],
@@ -144,7 +151,7 @@ async def vwap(
 
     values = series_to_json(
         vwap_series,
-        limit=points if points is not None else DEFAULT_POINTS,
+        limit=limit,
         value_key="vwap",
     )
 
@@ -156,6 +163,7 @@ async def vwap(
         "end": metadata["end"],
         "values": values,
         "candles": metadata["candles_returned"],
+        "history": history_details(metadata, points=limit, returned=len(values)),
     }
 
 
@@ -176,7 +184,8 @@ async def pivot_points(
     if lookback is not None and lookback <= 0:
         raise ValueError("lookback must be positive when provided")
 
-    bars = compute_window(lookback, multiplier=5, min_padding=20) if lookback else None
+    minimum_bars = (lookback or 1) + 1
+    columns = ("high", "low", "close", "open") if method.lower() == "demark" else ("high", "low", "close")
 
     return await compute_frame_indicator(
         ctx,
@@ -186,9 +195,10 @@ async def pivot_points(
         interval=interval,
         start=start,
         end=end,
-        bars=bars or 50,
+        bars=minimum_bars,
+        minimum_bars=minimum_bars,
         points=points,
-        required_columns=("high", "low", "close"),
+        required_columns=columns,
         extra_metadata={"method": method, "lookback": lookback},
     )
 
@@ -224,6 +234,7 @@ async def bollinger_bands(
         start=start,
         end=end,
         bars=compute_window(length, multiplier=3, min_padding=20),
+        minimum_bars=length,
         points=points,
         extra_metadata={"length": length, "std_dev": std_dev, "ma_mode": ma_mode},
     )

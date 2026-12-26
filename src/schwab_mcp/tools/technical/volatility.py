@@ -20,15 +20,21 @@ from .base import (
     Interval,
     StartTime,
     Symbol,
-    compute_window,
     ensure_columns,
     fetch_price_frame,
+    history_details,
+    normalize_interval,
 )
 
 __all__ = ["register"]
 
 _WEEK_DAYS = 5
 _MONTH_DAYS = 21
+_YEAR_DAYS = 252
+_YEAR_WEEKS = 52
+_INTRADAY_REFERENCE_SESSIONS = 5
+_REGULAR_OPEN = 9 * 60 + 30
+_REGULAR_CLOSE = 16 * 60
 
 
 def _volatility_regime(annualized_pct: float) -> str:
@@ -56,59 +62,125 @@ def _round(value: float, digits: int = 2) -> float:
     return float(round(value, digits))
 
 
+def _regular_session_index(index: pd.Index, bar_minutes: int) -> pd.DatetimeIndex:
+    if not isinstance(index, pd.DatetimeIndex) or index.tz is None or index.hasnans or not index.is_unique:
+        raise ValueError("Intraday volatility requires unique, timezone-aware candle timestamps.")
+
+    eastern = index.tz_convert("America/New_York").to_series().dt
+    minutes = eastern.hour * 60 + eastern.minute
+    if ((eastern.dayofweek >= 5) | (minutes < _REGULAR_OPEN) | (minutes + bar_minutes > _REGULAR_CLOSE)).any():
+        raise ValueError("Intraday volatility requires US equity regular-session candles (09:30–16:00 Eastern).")
+
+    return index
+
+
+def _validate_prices(prices: pd.Series | pd.DataFrame) -> None:
+    values = prices.to_numpy(dtype=float, na_value=np.nan)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError("Historical volatility requires positive, finite prices.")
+
+
 async def historical_volatility(
     ctx: SchwabContext,
     symbol: Symbol,
-    period: Annotated[int, "Rolling window size for volatility"] = 20,
+    period: Annotated[int, "Rolling window size in bar observations"] = 20,
     interval: Interval = "1d",
     start: StartTime = None,
     end: EndTime = None,
     bars: Annotated[
         int | None,
-        (
-            "Override the number of candles fetched. Defaults to fetching a padded "
-            "window sized for the requested period."
-        ),
+        "Optional automatic candle target. A smaller target can leave the percentile reference incomplete.",
     ] = None,
     annualize_factor: Annotated[
-        int,
-        "Trading sessions per year used for annualization (default 252 for US equities).",
-    ] = 252,
+        int | None,
+        "Optional observations per year for annualized outputs. Defaults to 252 for daily bars, "
+        "52 for weekly bars, or 252 full US equity regular sessions for intraday bars.",
+    ] = None,
     method: Annotated[
         str,
         "Volatility method: close_to_close (default), log_returns, or parkinson.",
     ] = "close_to_close",
+    percentile_lookback: Annotated[
+        int | None,
+        "Recent realized-volatility observations used for rank and historical min/max/mean, including the latest. "
+        "Defaults to 252 daily observations, 52 weekly observations, or five nominal regular sessions of intraday bars.",
+    ] = None,
 ) -> JSONType:
-    """Compute historical volatility statistics for Schwab price history."""
+    """Estimate historical volatility by bar interval using square-root-of-time scaling.
+
+    Values are percentage points. Intraday estimates use regular-session bars
+    and exclude returns across gaps. The horizons are historical approximations.
+    The percentile is the share of the reference sample strictly below the
+    latest realized volatility. The reference includes the latest observation.
+    """
     if period <= 1:
         raise ValueError("period must be greater than 1")
-    if annualize_factor <= 0:
-        raise ValueError("annualize_factor must be positive")
+    if bars is not None and (type(bars) is not int or bars <= 0):
+        raise ValueError("bars must be a positive integer")
+    if percentile_lookback is not None and (type(percentile_lookback) is not int or percentile_lookback <= 0):
+        raise ValueError("percentile_lookback must be a positive integer")
+    if annualize_factor is not None and (type(annualize_factor) is not int or annualize_factor <= 0):
+        raise ValueError("annualize_factor must be positive and an integer")
 
     method_key = method.strip().lower()
     valid_methods = {"close_to_close", "log_returns", "parkinson"}
     if method_key not in valid_methods:
         raise ValueError("Invalid method. Choose from close_to_close, log_returns, or parkinson.")
 
+    interval_key = normalize_interval(interval)
+    bar_minutes = int(interval_key[:-1]) if interval_key.endswith("m") else None
+    if bar_minutes is not None:
+        bars_per_day = (_REGULAR_CLOSE - _REGULAR_OPEN) / bar_minutes
+        default_annualize_factor = int(_YEAR_DAYS * bars_per_day)
+        default_lookback = _INTRADAY_REFERENCE_SESSIONS * int(bars_per_day)
+        session_basis = "US equity regular session, 390 minutes per full day, 252 sessions per year"
+    elif interval_key == "1w":
+        bars_per_day = 1 / _WEEK_DAYS
+        default_annualize_factor = _YEAR_WEEKS
+        default_lookback = _YEAR_WEEKS
+        session_basis = "52 weekly bars per year, 5 trading days per week"
+    else:
+        bars_per_day = 1.0
+        default_annualize_factor = _YEAR_DAYS
+        default_lookback = _YEAR_DAYS
+        session_basis = "252 daily bars per year"
+    effective_factor = annualize_factor if annualize_factor is not None else default_annualize_factor
+    lookback = percentile_lookback if percentile_lookback is not None else default_lookback
+
     required_points = period + 1 if method_key != "parkinson" else period
-    window = bars if bars is not None else compute_window(period, multiplier=2, min_padding=10)
-    window = max(window, required_points)
+    if bars is not None:
+        window = max(bars, required_points)
+    else:
+        window = required_points + lookback - 1
+        if bar_minutes is not None and method_key != "parkinson":
+            # Consecutive returns within each full session use one extra candle.
+            returns_needed = window - 1
+            returns_per_session = int(bars_per_day) - 1
+            window += (returns_needed - 1) // returns_per_session
 
     frame, metadata = await fetch_price_frame(
         ctx,
         symbol,
-        interval=interval,
+        interval=interval_key,
         start=start,
         end=end,
         bars=window,
+        extended_hours=False if bar_minutes is not None else None,
+        minimum_bars=required_points,
+        required_columns=("high", "low") if method_key == "parkinson" else ("close",),
     )
 
     if frame.empty:
         raise ValueError("Price history request returned no data.")
 
+    intraday_index = _regular_session_index(frame.index, bar_minutes) if bar_minutes is not None else None
+
     if method_key == "parkinson":
         ensure_columns(frame, ("high", "low"))
-        working = frame[["high", "low"]].dropna()
+        working = frame[["high", "low"]]
+        _validate_prices(working)
+        if (working["high"] < working["low"]).any():
+            raise ValueError("Parkinson volatility requires high prices at or above low prices.")
         if len(working) < required_points:
             raise ValueError("Not enough high/low data to compute Parkinson volatility for the requested period.")
 
@@ -119,13 +191,19 @@ async def historical_volatility(
         vol_series = cast(pd.Series, vol_series)
     else:
         ensure_columns(frame, ("close",))
-        closes = frame["close"].dropna()
+        closes = frame["close"]
+        _validate_prices(closes)
         if len(closes) < required_points:
             raise ValueError("Not enough closing prices to compute historical volatility for the requested period.")
 
         returns = np.log(closes / closes.shift(1)) if method_key == "log_returns" else closes.pct_change()
 
+        if intraday_index is not None and bar_minutes is not None:
+            consecutive = intraday_index.to_series().diff().eq(pd.Timedelta(minutes=bar_minutes))
+            returns = returns.loc[consecutive]
         returns = returns.dropna()
+        if not np.isfinite(returns.to_numpy()).all():
+            raise ValueError("Historical volatility requires finite returns.")
         if len(returns) < period:
             raise ValueError("Not enough return values to compute historical volatility for the requested period.")
 
@@ -136,21 +214,25 @@ async def historical_volatility(
     if vol_series.empty:
         raise ValueError("Unable to compute historical volatility with the provided inputs.")
 
-    daily_vol = float(vol_series.iloc[-1])
-    daily_vol_pct = daily_vol * 100.0
-    weekly_vol_pct = daily_vol * math.sqrt(_WEEK_DAYS) * 100.0
-    monthly_vol_pct = daily_vol * math.sqrt(_MONTH_DAYS) * 100.0
-    annualized_vol_pct = daily_vol * math.sqrt(annualize_factor) * 100.0
+    bar_vol = float(vol_series.iloc[-1])
+    bar_vol_pct = bar_vol * 100.0
+    annualized_vol_pct = bar_vol * math.sqrt(effective_factor) * 100.0
+    reference = vol_series.tail(lookback)
+    scaled = reference * math.sqrt(effective_factor) * 100.0
 
-    percentile_rank = _compute_percentile(vol_series, daily_vol)
-
-    if vol_series.empty:
-        min_vol = max_vol = mean_vol = 0.0
-    else:
-        scaled = vol_series * math.sqrt(annualize_factor) * 100.0
-        min_vol = float(scaled.min())
-        max_vol = float(scaled.max())
-        mean_vol = float(scaled.mean())
+    # Scaling every observation by the same positive factor preserves its rank.
+    percentile_rank = _compute_percentile(reference, bar_vol)
+    observed = len(reference)
+    reference_start, reference_end = reference.index[0], reference.index[-1]
+    reference_details = {
+        "kind": "realized_volatility",
+        "lookback": lookback,
+        "observations": observed,
+        "start": reference_start.isoformat() if isinstance(reference_start, _dt.datetime) else None,
+        "end": reference_end.isoformat() if isinstance(reference_end, _dt.datetime) else None,
+    }
+    if observed < lookback:
+        reference_details["warning"] = f"Percentile reference is incomplete: {observed} of {lookback} observations."
 
     return {
         "symbol": metadata["symbol"],
@@ -159,17 +241,22 @@ async def historical_volatility(
         "end": metadata["end"],
         "candles": metadata["candles_returned"],
         "period": period,
-        "annualize_factor": annualize_factor,
+        "annualize_factor": effective_factor,
+        "annualize_factor_overridden": annualize_factor is not None,
+        "session_basis": session_basis,
         "method": method_key,
-        "daily_vol": _round(daily_vol_pct),
-        "weekly_vol": _round(weekly_vol_pct),
-        "monthly_vol": _round(monthly_vol_pct),
+        "bar_vol": _round(bar_vol_pct, 6),
+        "daily_vol": _round(bar_vol_pct * math.sqrt(bars_per_day)),
+        "weekly_vol": _round(bar_vol_pct * math.sqrt(_WEEK_DAYS * bars_per_day)),
+        "monthly_vol": _round(bar_vol_pct * math.sqrt(_MONTH_DAYS * bars_per_day)),
         "annualized_vol": _round(annualized_vol_pct),
         "percentile_rank": _round(percentile_rank, 1),
+        "percentile_reference": reference_details,
         "regime": _volatility_regime(annualized_vol_pct),
-        "min_vol": _round(min_vol),
-        "max_vol": _round(max_vol),
-        "mean_vol": _round(mean_vol),
+        "min_vol": _round(float(scaled.min())),
+        "max_vol": _round(float(scaled.max())),
+        "mean_vol": _round(float(scaled.mean())),
+        "history": history_details(metadata),
     }
 
 
@@ -215,6 +302,8 @@ async def expected_move(
             symbol,
             interval=interval,
             bars=1,
+            minimum_bars=1,
+            required_columns=("close",),
         )
 
         if frame.empty or "close" not in frame.columns:
@@ -270,6 +359,7 @@ async def expected_move(
                 "start": metadata["start"],
                 "end": metadata["end"],
                 "candles": metadata["candles_returned"],
+                "history": history_details(metadata),
             }
         )
     else:

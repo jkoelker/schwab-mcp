@@ -405,7 +405,7 @@ def test_pivot_points_demark_requires_open_column(monkeypatch, dummy_ctx, ohlcv_
 
     monkeypatch.setattr(base, "fetch_price_frame", fake_fetch)
 
-    with pytest.raises(ValueError, match="requires an 'open' column"):
+    with pytest.raises(ValueError, match="open"):
         run(overlays.pivot_points(dummy_ctx, "HOOD", method="demark"))
 
 
@@ -556,6 +556,175 @@ def test_historical_volatility_close_to_close(monkeypatch, dummy_ctx, price_data
     assert result["percentile_rank"] == pytest.approx(round(percentile, 1))
 
 
+@pytest.mark.parametrize("override", [None, 100])
+def test_historical_volatility_scales_weekly_bars(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext, override: int | None
+) -> None:
+    index = pd.date_range("2024-01-05", periods=4, freq="W-FRI", tz="UTC")
+    frame = pd.DataFrame({"close": [100, 101, 99.99, 102.9897]}, index=index)
+    metadata = {"symbol": "HOOD", "interval": "1w", "start": None, "end": None, "candles_returned": len(frame)}
+    _patch_price_frame(monkeypatch, volatility, frame, metadata)
+
+    result = run_tool(
+        volatility.historical_volatility(dummy_ctx, "HOOD", period=2, interval="1w", annualize_factor=override)
+    )
+
+    first_bar_vol_pct = math.sqrt(2)
+    latest_bar_vol_pct = 2 * math.sqrt(2)
+    annual_scale = math.sqrt(52 if override is None else override)
+    assert result["interval"] == "1w"
+    assert result["annualize_factor"] == (52 if override is None else override)
+    assert result["annualize_factor_overridden"] is (override is not None)
+    assert result["bar_vol"] == pytest.approx(round(latest_bar_vol_pct, 6))
+    assert result["daily_vol"] == round(latest_bar_vol_pct / math.sqrt(5), 2)
+    assert result["weekly_vol"] == round(latest_bar_vol_pct, 2)
+    assert result["monthly_vol"] == round(latest_bar_vol_pct * math.sqrt(21 / 5), 2)
+    assert result["annualized_vol"] == round(latest_bar_vol_pct * annual_scale, 2)
+    assert result["min_vol"] == round(first_bar_vol_pct * annual_scale, 2)
+    assert result["max_vol"] == result["annualized_vol"]
+    assert result["mean_vol"] == round((first_bar_vol_pct + latest_bar_vol_pct) / 2 * annual_scale, 2)
+    assert result["percentile_rank"] == 50.0
+    assert result["percentile_reference"]["lookback"] == 52
+
+
+def test_historical_volatility_reference_window_controls_rank_and_summary(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    # The two-return estimates in units of 1/sqrt(2) are 3, 3, 0, 0, 1, 1.
+    index = pd.date_range("2024-01-02", periods=8, freq="B", tz="UTC")
+    frame = pd.DataFrame({"close": [100, 100, 400, 400, 400, 400, 800, 800]}, index=index)
+    metadata = {"symbol": "HOOD", "interval": "1d", "start": None, "end": None, "candles_returned": len(frame)}
+    _patch_price_frame(monkeypatch, volatility, frame, metadata)
+
+    long = run_tool(
+        volatility.historical_volatility(dummy_ctx, "HOOD", period=2, percentile_lookback=6, annualize_factor=1)
+    )
+    short = run_tool(
+        volatility.historical_volatility(dummy_ctx, "HOOD", period=2, percentile_lookback=2, annualize_factor=1)
+    )
+
+    latest_pct = 100 / math.sqrt(2)
+    assert long["period"] == short["period"] == 2
+    assert long["daily_vol"] == short["daily_vol"] == round(latest_pct, 2)
+    assert long["percentile_rank"] == 33.3  # Two estimates below the latest, including neither tie.
+    assert short["percentile_rank"] == 0.0  # Latest and one equal prior estimate.
+    assert long["min_vol"] == 0.0
+    assert long["max_vol"] == round(3 * latest_pct, 2)
+    assert long["mean_vol"] == round(4 / 3 * latest_pct, 2)
+    assert short["min_vol"] == short["max_vol"] == short["mean_vol"] == round(latest_pct, 2)
+    assert long["percentile_reference"] == {
+        "kind": "realized_volatility",
+        "lookback": 6,
+        "observations": 6,
+        "start": "2024-01-04T00:00:00+00:00",
+        "end": "2024-01-11T00:00:00+00:00",
+    }
+    assert short["percentile_reference"]["start"] == "2024-01-10T00:00:00+00:00"
+
+
+def test_historical_volatility_reports_short_reference_with_explicit_history(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext, price_data: tuple[pd.DataFrame, dict[str, Any]]
+) -> None:
+    frame, metadata = price_data
+
+    async def fake_fetch(ctx: SchwabContext, symbol: str, **kwargs: Any) -> tuple[pd.DataFrame, dict[str, Any]]:
+        assert kwargs["bars"] == 6
+        assert kwargs["start"] == "2024-01-01"
+        return frame, metadata
+
+    monkeypatch.setattr(volatility, "fetch_price_frame", fake_fetch)
+    result = run_tool(
+        volatility.historical_volatility(
+            dummy_ctx, "HOOD", period=3, bars=6, start="2024-01-01", percentile_lookback=10
+        )
+    )
+    reference = result["percentile_reference"]
+    assert reference["lookback"] == 10
+    assert reference["observations"] == 3
+    assert reference["start"] == "2024-01-04T00:00:00+00:00"
+    assert reference["end"] == "2024-01-06T00:00:00+00:00"
+    assert "3 of 10" in reference["warning"]
+
+
+@pytest.mark.parametrize("lookback", [0, -1])
+def test_historical_volatility_rejects_invalid_reference_lookback(dummy_ctx: SchwabContext, lookback: int) -> None:
+    with pytest.raises(ValueError, match="percentile_lookback must be a positive integer"):
+        run(volatility.historical_volatility(dummy_ctx, "HOOD", percentile_lookback=lookback))
+
+
+@pytest.mark.parametrize("method", ["close_to_close", "log_returns"])
+def test_historical_volatility_scales_intraday_and_excludes_gaps(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    index = pd.to_datetime(["2024-03-08 20:50", "2024-03-08 20:55", "2024-03-11 13:30", "2024-03-11 13:35"], utc=True)
+    candles = [
+        {"datetime": int(timestamp.timestamp() * 1000), "close": close}
+        for timestamp, close in zip(index, (100, 101, 200, 198), strict=True)
+    ]
+    fetcher = object()
+    ctx = cast(
+        SchwabContext, SimpleNamespace(price_history=SimpleNamespace(get_price_history_every_five_minutes=fetcher))
+    )
+
+    async def fake_call(func: Any, symbol: str, **kwargs: Any) -> dict[str, Any]:
+        assert func is fetcher
+        assert symbol == "HOOD"
+        assert kwargs["need_extended_hours_data"] is False
+        return {"symbol": symbol, "candles": candles}
+
+    monkeypatch.setattr(base, "call", fake_call)
+
+    result = run_tool(
+        volatility.historical_volatility(
+            ctx, "HOOD", period=2, interval="5m", method=method, start="2024-03-08", end="2024-03-12"
+        )
+    )
+
+    spread = 0.02 if method == "close_to_close" else math.log(1.01) - math.log(0.99)
+    bar_vol_pct = spread / math.sqrt(2) * 100
+    assert result["bar_vol"] == pytest.approx(round(bar_vol_pct, 6))
+    assert result["daily_vol"] == round(bar_vol_pct * math.sqrt(78), 2)
+    assert result["weekly_vol"] == round(bar_vol_pct * math.sqrt(78 * 5), 2)
+    assert result["monthly_vol"] == round(bar_vol_pct * math.sqrt(78 * 21), 2)
+    assert result["annualize_factor"] == 78 * 252
+    assert result["annualized_vol"] == round(bar_vol_pct * math.sqrt(78 * 252), 2)
+    assert "390 minutes" in result["session_basis"]
+    assert result["history"]["target_bars"] == 397
+    assert result["percentile_reference"]["lookback"] == 390
+    assert result["percentile_reference"]["observations"] == 1
+    assert "1 of 390" in result["percentile_reference"]["warning"]
+
+
+def test_historical_volatility_rejects_out_of_session_intraday_bars(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    index = pd.date_range("2024-03-11 13:25", periods=3, freq="5min", tz="UTC")
+    frame = pd.DataFrame({"close": [100, 101, 99]}, index=index)
+    _patch_price_frame(monkeypatch, volatility, frame, {})
+
+    with pytest.raises(ValueError, match="regular-session candles"):
+        run(volatility.historical_volatility(dummy_ctx, "HOOD", period=2, interval="5m"))
+
+
+@pytest.mark.parametrize(
+    ("method", "column", "value"),
+    [("close_to_close", "close", 0.0), ("log_returns", "close", float("inf")), ("parkinson", "low", float("nan"))],
+)
+def test_historical_volatility_rejects_invalid_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    dummy_ctx: SchwabContext,
+    ohlcv_data: tuple[pd.DataFrame, dict[str, Any]],
+    method: str,
+    column: str,
+    value: float,
+) -> None:
+    frame, metadata = ohlcv_data
+    frame[column] = frame[column].astype(float)
+    frame.loc[frame.index[-1], column] = value
+    _patch_price_frame(monkeypatch, volatility, frame, metadata)
+
+    with pytest.raises(ValueError, match="positive, finite prices"):
+        run(volatility.historical_volatility(dummy_ctx, "HOOD", period=2, method=method))
+
+
 def test_historical_volatility_parkinson(monkeypatch, dummy_ctx, ohlcv_data):
     frame, metadata = ohlcv_data
 
@@ -583,6 +752,7 @@ def test_historical_volatility_parkinson(monkeypatch, dummy_ctx, ohlcv_data):
 
     assert result["method"] == "parkinson"
     assert result["daily_vol"] == pytest.approx(round(daily_vol * 100.0, 2))
+    assert result["annualized_vol"] == pytest.approx(round(daily_vol * math.sqrt(252) * 100.0, 2))
     assert result["regime"] in {
         "very_low",
         "low",

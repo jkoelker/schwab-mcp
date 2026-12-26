@@ -164,6 +164,67 @@ bound target order.
 
 *(See full tool list in `src/schwab_mcp/tools/`)*
 
+### Technical Indicator History
+
+When `start` is omitted, technical indicators size the lookback for both
+warm-up and `points`. The server counts usable candles and widens the range if
+needed, keeping `end` fixed. Automatic lookbacks make up to four requests,
+stop when a wider request adds no usable bars, and cap the range at 30 days
+for 1-minute candles, 180 days for other intraday candles, and 3,650 days for
+daily or weekly candles.
+
+Automatic lookbacks exclude forming intraday candles by bar duration. For
+daily and weekly bars, they use a conservative US equity cutoff of 8 p.m.
+Eastern on the session date or Friday, respectively. Explicit `start` and
+`end` ranges use the provider's candles within those bounds and can include a
+forming bar. The response identifies which candle policy was applied.
+
+`history` reports minimum, target, and usable candles, fetch attempts, and
+requested and returned points where applicable. If the calculation is still
+possible but falls short of the warm-up or output target, it returns a warning.
+A sample below the indicator's minimum produces an error. Recursive indicators
+budget extra observations to reduce sensitivity to their starting values. The
+targets use six periods for EMA, five times the combined slow and signal lookback for
+MACD, and longer budgets for Wilder-smoothed RSI, ATR, and ADX. These are
+warm-up heuristics and retain the indicator library's seed conventions.
+
+### Historical Volatility
+
+`historical_volatility` estimates volatility per bar with the close-to-close,
+log-return, or Parkinson method, then uses square-root-of-time scaling for the
+reported horizons. All volatility values, including `bar_vol` and the annualized
+min, max, and mean, are in percentage points. `period` counts bar observations.
+
+Daily bars use 5 sessions per week, 21 per month, and 252 per year. Weekly bars
+use 52 bars per year and 5 trading days per bar for the daily and monthly
+conversions. Intraday bars use a nominal 390-minute US equity regular session
+and 252 sessions per year. The intraday fetch excludes extended hours, and the
+return-based methods skip returns across overnight or missing-bar gaps. The
+intraday estimates represent regular-session variation scaled using a full
+session. Shortened sessions and gaps can reduce the available sample.
+
+An explicit `annualize_factor` overrides the number of observations per year
+for annualized fields and the regime. Daily, weekly, and monthly conversions
+still use the interval's session convention. These horizons are approximations
+based on historical data.
+
+`percentile_lookback` sets a separate reference window for the realized
+volatility percentile and the annualized min, max, and mean. It counts valid
+rolling volatility estimates, including the latest one. The default is 252
+estimates for daily bars, 52 for weekly bars, and five nominal regular sessions
+of bars for intraday data (390 estimates for 5-minute bars). Those are observation
+counts, so gaps can make the reference span more calendar time. The rank is the
+percentage of reference values strictly below the latest estimate. Ties,
+including the latest estimate itself, count in the sample size only.
+
+The server budgets additional history for the reference when fetching an
+automatic range. An explicit `start` keeps the requested range fixed, and an
+explicit `bars` sets the automatic candle target. `percentile_reference`
+reports the requested and actual observation counts, the timestamps of the
+first and last estimates used, and a warning if the sample is short. This rank
+describes historical price variation. An implied-volatility rank would require
+a separate history of options-implied volatility.
+
 ## Development
 
 To contribute to this project:
