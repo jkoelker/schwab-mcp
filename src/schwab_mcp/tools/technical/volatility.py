@@ -185,10 +185,19 @@ async def expected_move(
     ] = None,
     multiplier: Annotated[
         float,
-        "Adjustment multiplier for the straddle (default 0.85 for ~1 std dev).",
+        "Heuristic adjustment multiplier for the straddle premium (default 0.85).",
     ] = 0.85,
 ) -> JSONType:
-    """Calculate the option-priced ±1 standard deviation move."""
+    """Estimate a move using an at-the-money straddle premium for one expiration.
+
+    The raw move is call premium plus put premium. The adjusted move multiplies
+    that sum by multiplier. The 1x and 2x boundaries add and subtract multiples
+    of the adjusted move from the underlying price. These ranges have no
+    calibrated coverage probability.
+
+    The *_percent result fields are ratios (0.02 means 2%).
+    Interval controls only the fallback price-history request.
+    """
     chain: Mapping[str, Any] | None = None
     metadata: dict[str, Any] | None = None
 
