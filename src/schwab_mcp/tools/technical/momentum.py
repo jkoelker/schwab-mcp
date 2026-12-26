@@ -47,7 +47,8 @@ async def rsi(
         interval=interval,
         start=start,
         end=end,
-        bars=compute_window(length, multiplier=3, min_padding=20),
+        bars=compute_window(length + 1, multiplier=6, min_padding=20),
+        minimum_bars=length + 1,
         points=points,
         value_key=f"rsi_{length}",
         extra_metadata={"length": length},
@@ -71,7 +72,7 @@ async def stoch(
     if d_length <= 0 or smooth_k <= 0:
         raise ValueError("d_length and smooth_k must be positive integers")
 
-    longest = max(k_length, d_length + smooth_k)
+    minimum_bars = k_length + smooth_k + d_length - 2
 
     return await compute_frame_indicator(
         ctx,
@@ -88,7 +89,8 @@ async def stoch(
         interval=interval,
         start=start,
         end=end,
-        bars=compute_window(longest, multiplier=3, min_padding=5),
+        bars=minimum_bars,
+        minimum_bars=minimum_bars,
         points=points,
         required_columns=("high", "low", "close"),
         extra_metadata={

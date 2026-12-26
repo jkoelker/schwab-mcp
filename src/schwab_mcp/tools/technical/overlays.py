@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import pandas as pd
 from mcp.server.mcpserver import MCPServer
@@ -13,7 +13,6 @@ from schwab_mcp.tools._registration import register_tool
 from schwab_mcp.tools.utils import JSONType
 
 from .base import (
-    DEFAULT_POINTS,
     EndTime,
     Interval,
     Points,
@@ -23,7 +22,10 @@ from .base import (
     compute_window,
     ensure_columns,
     fetch_price_frame,
+    history_details,
+    normalize_interval,
     pandas_ta,
+    requested_points,
     series_to_json,
 )
 
@@ -32,10 +34,13 @@ __all__ = ["register"]
 # pandas_ta_classic (the pinned indicator library, aliased as `pandas_ta` in
 # .base) has no `pivot_points` attribute under any version we've run against
 # (confirmed empty on 0.3.59 — no top-level function, no submodule), so the
-# indicator is computed directly below instead. vwap/bbands still use
-# pandas_ta since those genuinely exist there.
+# indicator is computed directly below instead.
 
 _PIVOT_METHODS = ("standard", "fibonacci", "camarilla", "woodie", "demark")
+_VWAP_COLUMNS = ("high", "low", "close", "volume")
+_SESSION_TZ = "America/New_York"
+_SESSION_OPEN = 9 * 60 + 30
+_SESSION_CLOSE = 16 * 60
 
 
 def _compute_pivot_points(frame: pd.DataFrame, *, method: str, lookback: int | None) -> pd.DataFrame:
@@ -105,57 +110,123 @@ def _compute_pivot_points(frame: pd.DataFrame, *, method: str, lookback: int | N
 async def vwap(
     ctx: SchwabContext,
     symbol: Symbol,
-    length: Annotated[int | None, "Optional period applied to VWAP"] = None,
+    length: Annotated[
+        int | None, "Rolling window in bars. Omit for session VWAP intraday or per-bar HLC3 otherwise."
+    ] = None,
     interval: Interval = "1d",
     start: StartTime = None,
     end: EndTime = None,
     points: Points = None,
 ) -> JSONType:
-    """Compute the Volume Weighted Average Price (VWAP)."""
-    if length is not None and length <= 0:
+    """Compute HLC3 volume-weighted prices from Schwab candles.
+
+    Intraday values use US equity regular hours (09:30–16:00 Eastern).
+    Rolling windows can cross sessions. Default intraday VWAP resets at the
+    session open and reports when the available candles leave it incomplete.
+    """
+    if length is not None and (type(length) is not int or length <= 0):
         raise ValueError("length must be positive when provided")
 
-    bars = compute_window(length, multiplier=3, min_padding=20) if length else None
+    limit = requested_points(points)
+    interval_key = normalize_interval(interval)
+    bar_minutes = int(interval_key[:-1]) if interval_key.endswith("m") else None
+    if length is not None:
+        mode = "rolling"
+        bars = length + limit - 1
+    elif bar_minutes is not None:
+        mode = "session"
+        # Budget a full session before the requested points so the first
+        # output can usually be calculated from the actual session open.
+        bars = (_SESSION_CLOSE - _SESSION_OPEN) // bar_minutes + limit - 1
+    else:
+        mode = "bar"
+        bars = limit
 
-    frame, metadata = await fetch_price_frame(ctx, symbol, interval=interval, start=start, end=end, bars=bars)
-
-    ensure_columns(frame, ("high", "low", "close", "volume"))
-
-    volume = frame["volume"].astype(float)
-    positive_volume_mask = volume.notna() & (volume > 0)
-    if not positive_volume_mask.any():
-        raise ValueError("Price history includes no positive volume, so VWAP cannot be computed.")
-
-    frame = frame.loc[positive_volume_mask].copy()
-
-    vwap_series = pandas_ta.vwap(
-        high=frame["high"],
-        low=frame["low"],
-        close=frame["close"],
-        volume=frame["volume"],
-        length=length,
+    frame, metadata = await fetch_price_frame(
+        ctx,
+        symbol,
+        interval=interval_key,
+        start=start,
+        end=end,
+        bars=bars,
+        extended_hours=False if bar_minutes is not None else None,
+        minimum_bars=length or 1,
+        preserve_empty_candles=True,
     )
-    if vwap_series is None:
-        raise RuntimeError("pandas_ta_classic.vwap returned no values.")
 
-    vwap_series = vwap_series.dropna()
-    if vwap_series.empty:
-        raise ValueError("Not enough price history to compute VWAP.")
+    session_dates = open_bar = None
+    if bar_minutes is not None:
+        if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None:
+            raise ValueError("Intraday VWAP requires timezone-aware candle timestamps.")
+        eastern = frame.index.tz_convert(_SESSION_TZ)
+        clock = eastern.to_series(index=frame.index).dt
+        minutes = clock.hour * 60 + clock.minute
+        regular = (clock.dayofweek < 5) & (minutes >= _SESSION_OPEN) & (minutes + bar_minutes <= _SESSION_CLOSE)
+        frame = frame.loc[regular]
+        session_dates = clock.date.loc[regular]
+        open_bar = minutes.loc[regular].eq(_SESSION_OPEN) & clock.second.loc[regular].eq(0)
 
-    values = series_to_json(
-        vwap_series,
-        limit=points if points is not None else DEFAULT_POINTS,
-        value_key="vwap",
-    )
+    if frame.empty:
+        raise ValueError("No price history is available for the requested VWAP session or interval.")
+    if length is not None and len(frame) < length:
+        raise ValueError(f"Not enough price history to compute a {length}-bar rolling VWAP.")
+    ensure_columns(frame, _VWAP_COLUMNS)
+
+    prices = frame[list(_VWAP_COLUMNS)].replace([float("inf"), float("-inf")], float("nan"))
+    high = cast(pd.Series, prices["high"])
+    low = cast(pd.Series, prices["low"])
+    close = cast(pd.Series, prices["close"])
+    volume = cast(pd.Series, prices["volume"])
+    valid = prices.notna().all(axis=1) & volume.ge(0) & high.ge(low)
+    volume = volume.where(valid)
+    if not volume.gt(0).any():
+        raise ValueError("Price history includes no positive volume on valid bars, so VWAP cannot be computed.")
+    typical = high.add(low).add(close).div(3)
+    weighted = typical.mul(volume)
+
+    complete = None
+    if length is not None:
+        weight_sum = cast(pd.Series, volume.rolling(length, min_periods=length).sum())
+        price_sum = cast(pd.Series, weighted.rolling(length, min_periods=length).sum())
+    elif session_dates is not None and open_bar is not None and bar_minutes is not None:
+        weight_sum = cast(pd.Series, volume.groupby(session_dates).cumsum())
+        price_sum = cast(pd.Series, weighted.groupby(session_dates).cumsum())
+        adjacent = frame.index.to_series().diff().eq(pd.Timedelta(minutes=bar_minutes))
+        from_open = adjacent.where(session_dates.duplicated(), open_bar) & valid
+        complete = from_open.groupby(session_dates).cummin()
+    else:
+        weight_sum, price_sum = volume, weighted
+
+    vwap_series = cast(pd.Series, price_sum.div(weight_sum.where(weight_sum.gt(0))))
+    vwap_series = vwap_series.replace([float("inf"), float("-inf")], float("nan"))
+    values = series_to_json(vwap_series, limit=limit, value_key="vwap")
+    if not values:
+        raise ValueError("Not enough valid price history to compute VWAP with positive volume in its window.")
+
+    history = history_details({**metadata, "usable_bars": int(valid.sum())}, points=limit, returned=len(values))
+    if complete is not None:
+        for row in values:
+            row["complete_from_open"] = bool(complete.loc[pd.Timestamp(row["timestamp"])])
+        if any(not row["complete_from_open"] for row in values):
+            history.setdefault("warnings", []).append(
+                "Session VWAP includes partial values due to missing or invalid bars since the regular open."
+            )
 
     return {
         "symbol": metadata["symbol"],
         "interval": metadata["interval"],
         "length": length,
+        "mode": mode,
+        "anchor": "session_open" if mode == "session" else None,
+        "session": "us_equity_regular" if bar_minutes is not None else "provider_bars",
+        "session_timezone": _SESSION_TZ if bar_minutes is not None else None,
+        "price_basis": "hlc3",
+        "volume_basis": "bar_volume",
         "start": metadata["start"],
         "end": metadata["end"],
         "values": values,
         "candles": metadata["candles_returned"],
+        "history": history,
     }
 
 
@@ -176,7 +247,8 @@ async def pivot_points(
     if lookback is not None and lookback <= 0:
         raise ValueError("lookback must be positive when provided")
 
-    bars = compute_window(lookback, multiplier=5, min_padding=20) if lookback else None
+    minimum_bars = (lookback or 1) + 1
+    columns = ("high", "low", "close", "open") if method.lower() == "demark" else ("high", "low", "close")
 
     return await compute_frame_indicator(
         ctx,
@@ -186,9 +258,10 @@ async def pivot_points(
         interval=interval,
         start=start,
         end=end,
-        bars=bars or 50,
+        bars=minimum_bars,
+        minimum_bars=minimum_bars,
         points=points,
-        required_columns=("high", "low", "close"),
+        required_columns=columns,
         extra_metadata={"method": method, "lookback": lookback},
     )
 
@@ -224,6 +297,7 @@ async def bollinger_bands(
         start=start,
         end=end,
         bars=compute_window(length, multiplier=3, min_padding=20),
+        minimum_bars=length,
         points=points,
         extra_metadata={"length": length, "std_dev": std_dev, "ma_mode": ma_mode},
     )

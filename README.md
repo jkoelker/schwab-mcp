@@ -164,6 +164,53 @@ bound target order.
 
 *(See full tool list in `src/schwab_mcp/tools/`)*
 
+### Technical Indicator History
+
+When `start` is omitted, technical indicators size the lookback for both
+warm-up and `points`. The server counts usable candles and widens the range if
+needed, keeping `end` fixed. Automatic lookbacks make up to four requests,
+stop when a wider request adds no usable bars, and cap the range at 30 days
+for 1-minute candles, 180 days for other intraday candles, and 3,650 days for
+daily or weekly candles.
+
+Automatic lookbacks exclude forming intraday candles by bar duration. For
+daily and weekly bars, they use a conservative US equity cutoff of 8 p.m.
+Eastern on the session date or Friday, respectively. Explicit `start` and
+`end` ranges use the provider's candles within those bounds and can include a
+forming bar. The response identifies which candle policy was applied.
+
+`history` reports minimum, target, and usable candles, fetch attempts, and
+requested and returned points where applicable. If the calculation is still
+possible but falls short of the warm-up or output target, it returns a warning.
+A sample below the indicator's minimum produces an error. Recursive indicators
+budget extra observations to reduce sensitivity to their starting values. The
+targets use six periods for EMA, five times the combined slow and signal lookback for
+MACD, and longer budgets for Wilder-smoothed RSI, ATR, and ADX. These are
+warm-up heuristics and retain the indicator library's seed conventions.
+
+### Volume-Weighted Average Price (VWAP)
+
+VWAP weights each candle's typical price, `(high + low + close) / 3`, by its
+reported volume. Supplying `length=N` computes a rolling VWAP over the last N
+supplied bars and can cross session boundaries. Zero-volume bars occupy their
+place in the window with zero weight. A rolling window produces no value if it
+is incomplete, contains an invalid bar, or has zero total volume.
+
+Intraday calls use US equity regular hours, 9:30 a.m. to 4 p.m. Eastern, and
+request candles without extended hours. Omitting `length` on an intraday call
+resets VWAP at each regular session open. The server budgets full-session
+history for automatic lookbacks. Each session result has `complete_from_open`
+to flag whether all expected bars from the open through that result were
+available and valid. Partial results use available bars and carry a warning.
+On daily and weekly intervals without `length`, each candle's HLC3 is returned
+as a per-bar value. Intraday timestamps remain in UTC, and the response
+identifies the calculation mode, anchor, session, and price and volume basis.
+
+For a Thinkorswim comparison, use the same symbol, candle interval, session
+dates, regular-hours setting, and completed OHLCV bars. Compare session VWAP
+only where `complete_from_open` is true. Numerical parity with Thinkorswim
+has not been verified.
+
 ## Development
 
 To contribute to this project:

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import datetime
+import math
+from typing import Any
 
 import httpx
 import pytest
 from conftest import make_ctx, run
 
-from schwab_mcp.tools.technical import moving_average
+from schwab_mcp.tools.technical import moving_average, overlays, trend
 
 
 def test_moving_average_normalizes_candles_and_returns_real_indicator_values() -> None:
@@ -149,3 +151,229 @@ def test_moving_average_normalizes_candles_and_returns_real_indicator_values() -
             datetime.datetime(2024, 1, 6, tzinfo=datetime.timezone.utc),
         ),
     ]
+
+
+def _candle(timestamp: str, close: float | str) -> dict[str, Any]:
+    return {"datetime": int(datetime.datetime.fromisoformat(timestamp).timestamp() * 1000), "close": close}
+
+
+class _RangeHistoryClient:
+    def __init__(self, candles: list[dict[str, Any]], *, enforce_range: bool = True) -> None:
+        self.candles = candles
+        self.enforce_range = enforce_range
+        self.requests: list[tuple[datetime.datetime, datetime.datetime]] = []
+
+    async def _fetch(
+        self, symbol: str, *, start_datetime: datetime.datetime, end_datetime: datetime.datetime
+    ) -> httpx.Response:
+        self.requests.append((start_datetime, end_datetime))
+        start_ms, end_ms = start_datetime.timestamp() * 1000, end_datetime.timestamp() * 1000
+        candles = [row for row in self.candles if not self.enforce_range or start_ms <= row["datetime"] <= end_ms]
+        return httpx.Response(
+            200,
+            json={"symbol": symbol, "candles": candles},
+            request=httpx.Request("GET", "https://api.schwabapi.com/marketdata/v1/pricehistory"),
+        )
+
+    get_price_history_every_day = _fetch
+    get_price_history_every_minute = _fetch
+    get_price_history_every_week = _fetch
+
+
+def test_rolling_vwap_keeps_empty_candle_positions_through_the_fetcher() -> None:
+    candles = []
+    for day, price in enumerate((10, 20, None, 40, 50), start=11):
+        timestamp = f"2024-03-{day}T00:00:00+00:00"
+        row = _candle(timestamp, price if price is not None else 0)
+        if price is None:
+            del row["close"]
+        else:
+            row.update(high=price, low=price, volume=1)
+        candles.append(row)
+    result = run(
+        overlays.vwap(
+            make_ctx(_RangeHistoryClient(candles)), "MSFT", length=2, points=5, end="2024-03-16T01:00:00+00:00"
+        )
+    )
+
+    assert isinstance(result, dict)
+    assert result["candles"] == 5
+    assert result["history"]["usable_bars"] == 4
+    assert [row["vwap"] for row in result["values"]] == [15, 45]
+
+
+def test_moving_average_widens_daily_history_for_requested_points() -> None:
+    # A sparse equity with missing Wednesdays and no July 4 trading.
+    first = datetime.date(2025, 3, 1)
+    dates = [first + datetime.timedelta(days=offset) for offset in range(129)]
+    candles = [
+        _candle(f"{date}T00:00:00+00:00", 100 + offset)
+        for offset, date in enumerate(dates)
+        if date.weekday() in (0, 1, 3, 4) and date != datetime.date(2025, 7, 4)
+    ]
+    client = _RangeHistoryClient(candles)
+    result = run(
+        moving_average.moving_average(make_ctx(client), "MSFT", length=5, points=30, end="2025-07-08T01:00:00+00:00")
+    )
+
+    assert isinstance(result, dict)
+    assert len(client.requests) == 2
+    assert client.requests[1][0] < client.requests[0][0]
+    assert client.requests[1][1] == client.requests[0][1]
+    assert result["history"]["minimum_bars"] == 5
+    assert result["history"]["target_bars"] == 59
+    assert result["history"]["usable_bars"] >= 59
+    assert result["history"]["returned_points"] == result["history"]["requested_points"] == 30
+    assert "warnings" not in result["history"]
+    assert result["values"][-1]["sma_5"] == pytest.approx(sum(row["close"] for row in candles[-5:]) / 5, abs=1e-6)
+
+
+def test_moving_average_widens_intraday_history_across_market_closures() -> None:
+    candles = [_candle(f"2025-07-02T15:{minute:02d}:00+00:00", 70 + minute) for minute in range(20)]
+    candles += [
+        _candle("2025-07-03T15:00:00+00:00", 90),
+        _candle("2025-07-07T14:00:00+00:00", 100),
+        _candle("2025-07-07T14:01:00+00:00", "inf"),
+        _candle("2025-07-07T14:03:00+00:00", 500),
+        _candle("2025-07-07T14:02:00+00:00", 102),
+        _candle("2025-07-07T14:03:00+00:00", 104),
+        _candle("2025-07-07T14:04:00+00:00", 1000),  # still forming at end
+    ]
+    client = _RangeHistoryClient(candles)
+    result = run(
+        moving_average.moving_average(
+            make_ctx(client), "MSFT", interval="1m", length=2, points=3, end="2025-07-07T14:04:30+00:00"
+        )
+    )
+
+    assert isinstance(result, dict)
+    assert len(client.requests) == 2
+    assert result["history"]["candle_policy"] == "completed_only"
+    assert result["history"]["usable_bars"] == 24
+    assert result["values"][-1]["timestamp"] == "2025-07-07T14:03:00+00:00"
+    assert result["values"][-1]["sma_2"] == 103
+
+
+def test_explicit_indicator_range_stays_fixed_and_reports_short_history() -> None:
+    candles = [_candle(f"2025-07-0{day}T00:00:00+00:00", 100 + day) for day in range(1, 6)]
+    client = _RangeHistoryClient(candles, enforce_range=False)
+    start = "2025-07-02T00:00:00+00:00"
+    end = "2025-07-03T00:00:00+00:00"
+    result = run(moving_average.moving_average(make_ctx(client), "MSFT", length=2, points=4, start=start, end=end))
+
+    assert isinstance(result, dict)
+    assert client.requests == [(datetime.datetime.fromisoformat(start), datetime.datetime.fromisoformat(end))]
+    assert result["candles"] == 2
+    assert result["values"] == [{"timestamp": end, "sma_2": 102.5, "ema_2": 102.5}]
+    assert result["history"]["returned_points"] == 1
+    assert result["history"]["warnings"]
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_indicator_stops_when_widening_adds_no_usable_bars(empty: bool) -> None:
+    candles = [] if empty else [_candle(f"2025-07-0{day}T00:00:00+00:00", 100 + day) for day in (2, 3)]
+    client = _RangeHistoryClient(candles)
+    request = moving_average.moving_average(
+        make_ctx(client), "MSFT", length=2, points=5, end="2025-07-05T01:00:00+00:00"
+    )
+
+    if empty:
+        with pytest.raises(ValueError, match="found 0 usable candles, need at least 2"):
+            run(request)
+    else:
+        result = run(request)
+        assert isinstance(result, dict)
+        assert result["history"]["warnings"]
+        assert result["history"]["returned_points"] == 1
+    assert len(client.requests) == 2
+
+
+def test_large_intraday_window_respects_the_automatic_history_cap() -> None:
+    client = _RangeHistoryClient([])
+
+    with pytest.raises(ValueError, match="found 0 usable candles, need at least 1000000000"):
+        run(moving_average.moving_average(make_ctx(client), "MSFT", interval="1m", length=10**9))
+
+    assert len(client.requests) == 1
+    start, end = client.requests[0]
+    assert end - start == datetime.timedelta(days=30)
+
+
+def test_improving_but_sparse_intraday_history_stops_after_four_requests() -> None:
+    candles = [
+        _candle(f"2025-{date}T14:00:00+00:00", close)
+        for date, close in [("07-07", 104), ("07-01", 103), ("06-25", 102), ("06-12", 101)]
+    ]
+    client = _RangeHistoryClient(candles)
+    result = run(
+        moving_average.moving_average(
+            make_ctx(client), "MSFT", interval="1m", length=2, end="2025-07-08T15:00:00+00:00"
+        )
+    )
+
+    assert isinstance(result, dict)
+    assert [end - start for start, end in client.requests] == [datetime.timedelta(days=n) for n in (4, 8, 16, 30)]
+    assert result["history"]["usable_bars"] == 4
+    assert result["history"]["warnings"]
+
+
+@pytest.mark.parametrize(
+    ("interval", "dates", "end", "last"),
+    [
+        ("1d", ("07-02", "07-03", "07-07"), "07-07T18:00:00", "07-03"),
+        ("1w", ("06-23", "06-30", "07-07"), "07-11T18:00:00", "06-30"),
+    ],
+)
+def test_automatic_lookback_omits_forming_daily_and_weekly_candles(
+    interval: str, dates: tuple[str, ...], end: str, last: str
+) -> None:
+    client = _RangeHistoryClient(
+        [_candle(f"2025-{date}T00:00:00+00:00", 100 + offset) for offset, date in enumerate(dates)]
+    )
+    result = run(
+        moving_average.moving_average(
+            make_ctx(client), "MSFT", interval=interval, length=2, points=1, end=f"2025-{end}+00:00"
+        )
+    )
+
+    assert isinstance(result, dict)
+    assert result["values"][-1]["timestamp"] == f"2025-{last}T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("points", [0, -1])
+def test_indicator_rejects_nonpositive_points_before_fetching(points: int) -> None:
+    client = _RangeHistoryClient([])
+    with pytest.raises(ValueError, match="points must be a positive integer"):
+        run(moving_average.moving_average(make_ctx(client), "MSFT", points=points))
+    assert not client.requests
+
+
+@pytest.mark.parametrize("indicator", ["ema", "macd"])
+def test_recursive_indicators_converge_against_longer_history(indicator: str) -> None:
+    first = datetime.date(2024, 10, 1)
+    dates = [first + datetime.timedelta(days=offset) for offset in range(280)]
+    candles = [
+        _candle(f"{date}T00:00:00+00:00", 100 + offset / 10 + 3 * math.sin(offset / 5))
+        for offset, date in enumerate(dates)
+        if date.weekday() < 5
+    ]
+    end = "2025-07-08T01:00:00+00:00"
+    start = "2024-10-01T00:00:00+00:00"
+    ctx = make_ctx(_RangeHistoryClient(candles))
+    if indicator == "ema":
+        short = run(moving_average.moving_average(ctx, "MSFT", length=8, end=end))
+        reference = run(moving_average.moving_average(ctx, "MSFT", length=8, start=start, end=end))
+        columns = ("ema_8",)
+    else:
+        short = run(trend.macd(ctx, "MSFT", fast_length=4, slow_length=8, signal_length=12, end=end))
+        reference = run(trend.macd(ctx, "MSFT", fast_length=4, slow_length=8, signal_length=12, start=start, end=end))
+        columns = ("MACD_4_8_12", "MACDs_4_8_12", "MACDh_4_8_12")
+
+    assert isinstance(short, dict) and isinstance(reference, dict)
+    assert short["history"]["usable_bars"] < reference["history"]["usable_bars"]
+    assert "warnings" not in short["history"]
+    # Compare the same SMA-seeded implementation with substantially more history.
+    for row, expected in zip(short["values"], reference["values"], strict=True):
+        assert row["timestamp"] == expected["timestamp"]
+        for column in columns:
+            assert row[column] == pytest.approx(expected[column], rel=0, abs=5e-5)
