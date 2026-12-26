@@ -164,6 +164,26 @@ bound target order.
 
 *(See full tool list in `src/schwab_mcp/tools/`)*
 
+### Historical Volatility
+
+`historical_volatility` estimates volatility per bar with the close-to-close,
+log-return, or Parkinson method, then uses square-root-of-time scaling for the
+reported horizons. All volatility values, including `bar_vol` and the annualized
+min, max, and mean, are in percentage points. `period` counts bar observations.
+
+Daily bars use 5 sessions per week, 21 per month, and 252 per year. Weekly bars
+use 52 bars per year and 5 trading days per bar for the daily and monthly
+conversions. Intraday bars use a nominal 390-minute US equity regular session
+and 252 sessions per year. The intraday fetch excludes extended hours, and the
+return-based methods skip returns across overnight or missing-bar gaps. The
+intraday estimates represent regular-session variation scaled using a full
+session. Shortened sessions and gaps can reduce the available sample.
+
+An explicit `annualize_factor` overrides the number of observations per year
+for annualized fields and the regime. Daily, weekly, and monthly conversions
+still use the interval's session convention. These horizons are approximations
+based on historical data.
+
 ## Development
 
 To contribute to this project:
