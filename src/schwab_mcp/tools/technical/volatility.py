@@ -5,13 +5,16 @@ from __future__ import annotations
 import datetime as _dt
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Annotated, Any, cast
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
 from schwab_mcp.context import SchwabContext
+from schwab_mcp.tools._dates import parse_date
 from schwab_mcp.tools._registration import register_tool
 from schwab_mcp.tools.utils import JSONType, call
 
@@ -29,6 +32,8 @@ __all__ = ["register"]
 
 _WEEK_DAYS = 5
 _MONTH_DAYS = 21
+_QUOTE_AGE_LIMIT_SECONDS = 15 * 60
+_WIDE_SPREAD_RATIO = 0.25
 
 
 def _volatility_regime(annualized_pct: float) -> str:
@@ -180,34 +185,52 @@ async def expected_move(
     put_price: Annotated[float | None, "At-the-money put option premium"] = None,
     interval: Interval = "1d",
     underlying_price: Annotated[
-        float | None,
-        "Optional underlying price. If omitted, fetches the most recent close.",
+        float | None, "Optional reference price. Defaults to the chain's underlying price or the most recent close."
     ] = None,
     multiplier: Annotated[
         float,
-        "Adjustment multiplier for the straddle (default 0.85 for ~1 std dev).",
+        "Heuristic adjustment multiplier for the straddle premium (default 0.85).",
     ] = 0.85,
+    expiration_date: Annotated[
+        str | None, "Exact option expiration (YYYY-MM-DD). If omitted, select the closest strike across expirations."
+    ] = None,
 ) -> JSONType:
-    """Calculate the option-priced ±1 standard deviation move."""
-    chain: Mapping[str, Any] | None = None
+    """Estimate a move using an at-the-money straddle premium for one expiration.
+
+    The 1x and 2x boundaries are multiples of an adjusted premium heuristic.
+    Interval controls only the fallback price-history request.
+    """
+    expiry = _requested_expiration(expiration_date)
     metadata: dict[str, Any] | None = None
+    for label, value in (
+        ("call_price", call_price),
+        ("put_price", put_price),
+        ("underlying_price", underlying_price),
+        ("multiplier", multiplier),
+    ):
+        if value is not None and _positive_number(value) is None:
+            raise ValueError(f"{label} must be positive and finite")
 
-    if call_price is not None and call_price <= 0:
-        raise ValueError("call_price must be a positive value")
-    if put_price is not None and put_price <= 0:
-        raise ValueError("put_price must be a positive value")
-    if multiplier <= 0:
-        raise ValueError("multiplier must be a positive value")
-
+    chain: Mapping[str, Any] = {}
+    candidates = []
     underlying = underlying_price
+    underlying_source = "manual"
+    underlying_timestamp = None
 
-    needs_chain = call_price is None or put_price is None
-    if needs_chain:
-        chain = await _fetch_option_chain(ctx, symbol)
-
-        chain_underlying = chain.get("underlyingPrice") if chain else None
+    if call_price is None or put_price is None:
+        chain = await _fetch_option_chain(ctx, symbol, expiry)
+        chain_underlying = chain.get("underlyingPrice")
         if underlying is None and chain_underlying is not None:
-            underlying = float(chain_underlying)
+            underlying = _positive_number(chain_underlying)
+            if underlying is None:
+                raise ValueError("underlying_price must be positive and finite")
+            underlying_source = "option_chain"
+            underlying_quote = chain.get("underlying")
+            if isinstance(underlying_quote, Mapping):
+                underlying_timestamp = _market_timestamp(underlying_quote, ("quoteTimeInLong", "quoteTime"))
+        # Validate an explicit expiration before attempting a fallback price lookup.
+        if expiry is not None:
+            candidates = _paired_contracts(chain, symbol, expiry, call_price, put_price)
 
     if underlying is None:
         frame, metadata = await fetch_price_frame(
@@ -220,48 +243,81 @@ async def expected_move(
         if frame.empty or "close" not in frame.columns:
             raise ValueError("Unable to determine the underlying price from price history.")
 
-        underlying = float(frame["close"].iloc[-1])
+        closes = frame["close"].dropna()
+        if closes.empty or (underlying := _positive_number(closes.iloc[-1])) is None:
+            raise ValueError("underlying_price must be positive and finite")
+        underlying_source = "price_history_close"
+        timestamp = closes.index[-1]
+        if isinstance(timestamp, _dt.datetime):
+            underlying_timestamp = timestamp
 
-    if underlying <= 0:
-        raise ValueError("underlying_price must be positive")
+    strike = None
+    if call_price is not None and put_price is not None:
+        call_leg = _OptionLeg(call_price, "manual", {})
+        put_leg = _OptionLeg(put_price, "manual", {})
+        premium_basis = "manual_unverified"
+        expiration_source = "manual" if expiry is not None else None
+    else:
+        if not candidates:
+            candidates = _paired_contracts(chain, symbol, expiry, call_price, put_price)
+        expiry, strike, call_leg, put_leg = min(
+            candidates,
+            key=lambda pair: (abs(pair[1] - underlying), pair[0], pair[1], pair[2].sort_key(), pair[3].sort_key()),
+        )
+        premium_basis = "option_chain" if call_price is None and put_price is None else "mixed_unverified"
+        expiration_source = "option_chain"
 
-    if needs_chain:
-        call_contract, put_contract = _select_atm_contracts(chain, underlying)
-        if call_price is None:
-            call_price = _option_price(call_contract)
-        if put_price is None:
-            put_price = _option_price(put_contract)
-
-    if call_price is None or put_price is None:
-        raise ValueError("Unable to determine ATM call and put premiums.")
-
-    if call_price <= 0 or put_price <= 0:
-        raise ValueError("call_price and put_price must be positive values")
-
-    straddle_price = float(call_price) + float(put_price)
-    move_percent = straddle_price / float(underlying)
-    adjusted_move = straddle_price * float(multiplier)
-    adjusted_move_percent = adjusted_move / float(underlying)
+    straddle_price = call_leg.price + put_leg.price
+    move_percent = straddle_price / underlying
+    adjusted_move = straddle_price * multiplier
+    adjusted_move_percent = adjusted_move / underlying
 
     boundaries = {
-        "upper_1x": _round(float(underlying) + adjusted_move, 6),
-        "lower_1x": _round(float(underlying) - adjusted_move, 6),
-        "upper_2x": _round(float(underlying) + (adjusted_move * 2.0), 6),
-        "lower_2x": _round(float(underlying) - (adjusted_move * 2.0), 6),
+        "upper_1x": underlying + adjusted_move,
+        "lower_1x": underlying - adjusted_move,
+        "upper_2x": underlying + adjusted_move * 2.0,
+        "lower_2x": underlying - adjusted_move * 2.0,
     }
+    if not all(map(math.isfinite, (move_percent, adjusted_move_percent, *boundaries.values()))):
+        raise ValueError("Expected move exceeds the supported numeric range.")
+
+    as_of = _dt.datetime.now(tz=_dt.timezone.utc)
+    as_of_date = as_of.astimezone(ZoneInfo("America/New_York")).date()
+    delayed = chain.get("isDelayed") is True or chain.get("delayed") is True
+    dte = (expiry - as_of_date).days if expiry is not None else None
 
     response: dict[str, JSONType] = {
         "symbol": symbol.upper(),
-        "call_price": _round(float(call_price), 6),
-        "put_price": _round(float(put_price), 6),
-        "underlying_price": _round(float(underlying), 6),
+        "method": "straddle_heuristic",
+        "expiration_date": expiry.isoformat() if expiry is not None else None,
+        "expiration_source": expiration_source,
+        "days_to_expiration": dte,
+        "as_of_date": as_of_date.isoformat(),
+        "as_of": as_of.isoformat(),
+        "strike": strike,
+        "premium_basis": premium_basis,
+        "call_quote": _quote_details(call_leg, as_of, delayed=delayed),
+        "put_quote": _quote_details(put_leg, as_of, delayed=delayed),
+        "call_price": _round(call_leg.price, 6),
+        "put_price": _round(put_leg.price, 6),
+        "underlying_price": _round(underlying, 6),
+        "underlying_source": underlying_source,
+        "underlying_timestamp": underlying_timestamp.isoformat() if underlying_timestamp is not None else None,
         "expected_move": _round(straddle_price, 6),
         "expected_move_percent": _round(move_percent, 6),
         "multiplier": float(multiplier),
         "adjusted_move": _round(adjusted_move, 6),
         "adjusted_move_percent": _round(adjusted_move_percent, 6),
-        "boundaries": boundaries,
+        "boundaries": {key: _round(value, 6) for key, value in boundaries.items()},
     }
+
+    warnings = []
+    if premium_basis == "mixed_unverified":
+        warnings.append("The manual premium's contract identity and expiration could not be verified.")
+    if dte is not None and dte < 0:
+        warnings.append("The expiration predates the calculation date.")
+    if warnings:
+        response["warnings"] = warnings
 
     if metadata is not None:
         response.update(
@@ -290,13 +346,15 @@ def register(
     register_tool(server, historical_volatility, result_transform=result_transform)
 
 
-async def _fetch_option_chain(ctx: SchwabContext, symbol: str) -> Mapping[str, Any]:
+async def _fetch_option_chain(ctx: SchwabContext, symbol: str, expiry: _dt.date | None) -> Mapping[str, Any]:
+    date_kwargs: dict[str, Any] = {} if expiry is None else {"from_date": expiry, "to_date": expiry}
     response = await call(
         ctx.options.get_option_chain,
         symbol,
         contract_type=None,
         strike_count=10,
         include_underlying_quote=True,
+        **date_kwargs,
     )
 
     if not isinstance(response, Mapping):
@@ -305,80 +363,203 @@ async def _fetch_option_chain(ctx: SchwabContext, symbol: str) -> Mapping[str, A
     return cast(Mapping[str, Any], response)
 
 
-def _select_atm_contracts(
-    chain: Mapping[str, Any] | None, underlying: float
-) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    if not chain:
-        raise ValueError("Option chain response missing")
+@dataclass(frozen=True)
+class _OptionLeg:
+    price: float
+    source: str
+    contract: Mapping[str, Any]
 
-    call_map = chain.get("callExpDateMap") or {}
-    put_map = chain.get("putExpDateMap") or {}
+    def timestamp(self) -> _dt.datetime | None:
+        if self.source == "last":
+            return _market_timestamp(self.contract, ("tradeTimeInLong", "tradeTime"))
+        if self.source in ("mark", "midpoint"):
+            return _market_timestamp(self.contract, ("quoteTimeInLong", "quoteTime"))
+        return None
 
-    best: tuple[float, _dt.date, float, Mapping[str, Any], Mapping[str, Any]] | None = None
+    def sort_key(self) -> tuple[str, float, str, float]:
+        timestamp = self.timestamp()
+        return (
+            str(self.contract.get("symbol") or ""),
+            -timestamp.timestamp() if timestamp is not None else math.inf,
+            self.source,
+            self.price,
+        )
 
-    for exp_key, strikes in call_map.items():
-        exp_date = _parse_expiration(exp_key)
+
+def _requested_expiration(value: str | None) -> _dt.date | None:
+    try:
+        expiry = parse_date(value)
+    except ValueError:
+        raise ValueError("expiration_date must be a valid YYYY-MM-DD date") from None
+    if expiry is not None and expiry.isoformat() != value:
+        raise ValueError("expiration_date must be a valid YYYY-MM-DD date")
+    return expiry
+
+
+def _standard_contract(contract: Mapping[str, Any], *, symbol: str, side: str, expiry: _dt.date, strike: float) -> bool:
+    if any(contract.get(flag) for flag in ("nonStandard", "isNonStandard", "mini", "isMini")):
+        return False
+    deliverables = contract.get("optionDeliverablesList")
+    if isinstance(deliverables, list) and len(deliverables) > 1:
+        return False
+    if contract.get("multiplier") is not None and _positive_number(contract["multiplier"]) != 100:
+        return False
+    if contract.get("putCall") is not None and str(contract["putCall"]).upper() != side:
+        return False
+    if contract.get("underlyingSymbol") is not None and (
+        str(contract["underlyingSymbol"]).upper().lstrip("$") != symbol.upper().lstrip("$")
+    ):
+        return False
+    quoted_strike = contract.get("strikePrice", contract.get("strike"))
+    if quoted_strike is not None and _positive_number(quoted_strike) != strike:
+        return False
+    quoted_expiry = contract.get("expirationDate")
+    if quoted_expiry is not None:
+        if isinstance(quoted_expiry, str) and quoted_expiry[:10] == expiry.isoformat():
+            return True
+        timestamp = _market_timestamp(contract, ("expirationDate",))
+        return timestamp is not None and timestamp.date() == expiry
+    return True
+
+
+def _compatible_contracts(call_contract: Mapping[str, Any], put_contract: Mapping[str, Any]) -> bool:
+    if call_contract.get("symbol") and call_contract["symbol"] == put_contract.get("symbol"):
+        return False
+    for field in ("optionRoot", "settlementType", "exerciseType", "optionDeliverablesList", "deliverableNote"):
+        call_value, put_value = call_contract.get(field), put_contract.get(field)
+        if call_value and put_value and call_value != put_value:
+            return False
+    return True
+
+
+def _chain_legs(
+    expiration_map: Mapping[str, Any], symbol: str, side: str, expiry: _dt.date | None, manual_price: float | None
+) -> dict[tuple[_dt.date, float], list[_OptionLeg]]:
+    legs: dict[tuple[_dt.date, float], list[_OptionLeg]] = {}
+    for expiration_key, strikes in expiration_map.items():
+        try:
+            exp_date = _dt.date.fromisoformat(expiration_key.split(":", 1)[0])
+        except ValueError:
+            continue
+        if expiry is not None and exp_date != expiry:
+            continue
         for strike_key, contracts in strikes.items():
-            if not contracts:
+            strike = _positive_number(strike_key)
+            if strike is None:
                 continue
-            strike = _to_float(strike_key)
-            call_contract = contracts[0]
-            put_contract = _get_contract(put_map, exp_key, strike_key)
-            if put_contract is None:
-                continue
-
-            diff = abs(strike - underlying)
-            if best is None or (diff, exp_date, strike) < (best[0], best[1], best[2]):
-                best = (diff, exp_date, strike, call_contract, put_contract)
-
-    if best is None:
-        raise ValueError("Unable to locate at-the-money call and put contracts.")
-
-    return best[3], best[4]
+            for contract in contracts or []:
+                if not _standard_contract(contract, symbol=symbol, side=side, expiry=exp_date, strike=strike):
+                    continue
+                if manual_price is None:
+                    try:
+                        price, source = _option_price(contract)
+                    except ValueError:
+                        continue
+                else:
+                    price, source = manual_price, "manual"
+                legs.setdefault((exp_date, strike), []).append(_OptionLeg(price, source, contract))
+    return legs
 
 
-def _get_contract(exp_map: Mapping[str, Any], exp_key: str, strike_key: str) -> Mapping[str, Any] | None:
-    strikes = exp_map.get(exp_key)
-    if not strikes:
-        return None
-    contracts = strikes.get(strike_key)
-    if not contracts:
-        return None
-    return contracts[0]
+def _paired_contracts(
+    chain: Mapping[str, Any], symbol: str, expiry: _dt.date | None, call_price: float | None, put_price: float | None
+) -> list[tuple[_dt.date, float, _OptionLeg, _OptionLeg]]:
+    calls = _chain_legs(chain.get("callExpDateMap") or {}, symbol, "CALL", expiry, call_price)
+    puts = _chain_legs(chain.get("putExpDateMap") or {}, symbol, "PUT", expiry, put_price)
+    pairs = [
+        (exp_date, strike, call_leg, put_leg)
+        for (exp_date, strike), call_legs in calls.items()
+        for call_leg in call_legs
+        for put_leg in puts.get((exp_date, strike), ())
+        if _compatible_contracts(call_leg.contract, put_leg.contract)
+    ]
+    if not pairs:
+        suffix = f" for expiration {expiry.isoformat()}" if expiry is not None else ""
+        raise ValueError(f"Unable to locate at-the-money call and put contracts with usable premiums{suffix}.")
+    return pairs
 
 
-def _option_price(contract: Mapping[str, Any]) -> float:
+def _option_price(contract: Mapping[str, Any]) -> tuple[float, str]:
+    bid, ask = _positive_number(contract.get("bid")), _positive_number(contract.get("ask"))
+    if bid is not None and ask is not None and bid > ask:
+        raise ValueError("Option contract has a crossed bid and ask")
+
     for key in ("mark", "markPrice", "mark_price"):
-        value = contract.get(key)
-        if _is_positive_number(value):
-            return _to_float(value)
-
-    bid = contract.get("bid")
-    ask = contract.get("ask")
-    if _is_positive_number(bid) and _is_positive_number(ask):
-        return (_to_float(bid) + _to_float(ask)) / 2.0
-
-    for key in ("last", "lastPrice", "closePrice"):
-        value = contract.get(key)
-        if _is_positive_number(value):
-            return _to_float(value)
+        if (price := _positive_number(contract.get(key))) is not None:
+            return price, "mark"
+    if bid is not None and ask is not None:
+        return bid + (ask - bid) / 2.0, "midpoint"
+    for key, source in (("last", "last"), ("lastPrice", "last"), ("closePrice", "close")):
+        if (price := _positive_number(contract.get(key))) is not None:
+            return price, source
 
     raise ValueError("Option contract missing price information")
 
 
-def _parse_expiration(value: str) -> _dt.date:
-    date_part = value.split(":", 1)[0]
-    return _dt.date.fromisoformat(date_part)
-
-
-def _to_float(value: Any) -> float:
-    if isinstance(value, (int, float)):
-        return float(value)
-    return float(str(value))
-
-
-def _is_positive_number(value: Any) -> bool:
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
-        return value is not None and float(value) > 0
-    except (TypeError, ValueError):
-        return False
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _market_timestamp(contract: Mapping[str, Any], keys: tuple[str, ...]) -> _dt.datetime | None:
+    for key in keys:
+        raw = contract.get(key)
+        try:
+            if (epoch := _positive_number(raw)) is not None:
+                return _dt.datetime.fromtimestamp(epoch / 1000 if epoch >= 10**11 else epoch, tz=_dt.timezone.utc)
+            if isinstance(raw, str):
+                timestamp = _dt.datetime.fromisoformat(raw.removesuffix("Z") + "+00:00" if raw.endswith("Z") else raw)
+                if timestamp.tzinfo is not None:
+                    return timestamp.astimezone(_dt.timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None
+
+
+def _quote_details(leg: _OptionLeg, as_of: _dt.datetime, *, delayed: bool) -> dict[str, JSONType]:
+    if leg.source == "manual":
+        return {"source": "manual", "freshness": "unverified"}
+
+    contract = leg.contract
+    timestamp = leg.timestamp()
+    age = (as_of - timestamp).total_seconds() if timestamp is not None else None
+    freshness = "unknown"
+    warnings = []
+    if age is not None:
+        if age < 0:
+            warnings.append("The provider timestamp is after the calculation time.")
+        elif age > _QUOTE_AGE_LIMIT_SECONDS:
+            freshness = "stale"
+            warnings.append("The provider timestamp is more than 15 minutes old.")
+        else:
+            freshness = "recent_timestamp"
+    if delayed or contract.get("isDelayed") is True or contract.get("delayed") is True:
+        if freshness != "stale":
+            freshness = "delayed"
+        warnings.append("Schwab flagged the data as delayed.")
+    if leg.source in ("close", "last"):
+        warnings.append("Premium uses a fallback trade or close price.")
+
+    bid, ask = _positive_number(contract.get("bid")), _positive_number(contract.get("ask"))
+    if bid is not None and ask is not None:
+        midpoint = bid + (ask - bid) / 2.0
+        if (ask - bid) / midpoint > _WIDE_SPREAD_RATIO:
+            warnings.append("Bid-ask spread exceeds 25% of the midpoint.")
+        if leg.source == "mark" and not bid <= leg.price <= ask:
+            warnings.append("Mark is outside the bid-ask spread.")
+    elif bid is None and ask is not None:
+        warnings.append("No positive bid is available.")
+
+    return {
+        "symbol": contract.get("symbol"),
+        "source": leg.source,
+        "timestamp": timestamp.isoformat() if timestamp is not None else None,
+        "age_seconds": _round(age, 1) if age is not None else None,
+        "freshness": freshness,
+        "warnings": warnings,
+    }

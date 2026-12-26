@@ -31,6 +31,10 @@ move helpers.
   directly because the pinned `pandas_ta_classic` versions do not expose a
   compatible pivot-point function. Volatility tools use pandas/numpy math for
   domain-specific statistics and compact summaries.
+- `expected_move()` enforces an exact expiration when requested and identifies
+  the eligible same-strike contracts and premium sources. It reports available
+  quote times and flags unverified manual premiums. Its range is based on a
+  straddle premium heuristic.
 
 ## Flow
 
