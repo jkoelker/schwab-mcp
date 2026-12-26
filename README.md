@@ -164,6 +164,30 @@ bound target order.
 
 *(See full tool list in `src/schwab_mcp/tools/`)*
 
+### Technical Indicator History
+
+When `start` is omitted, technical indicators size the lookback for both
+warm-up and `points`. The server counts usable candles and widens the range if
+needed, keeping `end` fixed. Automatic lookbacks make up to four requests,
+stop when a wider request adds no usable bars, and cap the range at 30 days
+for 1-minute candles, 180 days for other intraday candles, and 3,650 days for
+daily or weekly candles.
+
+Automatic lookbacks exclude forming intraday candles by bar duration. For
+daily and weekly bars, they use a conservative US equity cutoff of 8 p.m.
+Eastern on the session date or Friday, respectively. Explicit `start` and
+`end` ranges use the provider's candles within those bounds and can include a
+forming bar. The response identifies which candle policy was applied.
+
+`history` reports minimum, target, and usable candles, fetch attempts, and
+requested and returned points where applicable. If the calculation is still
+possible but falls short of the warm-up or output target, it returns a warning.
+A sample below the indicator's minimum produces an error. Recursive indicators
+budget extra observations to reduce sensitivity to their starting values. The
+targets use six periods for EMA, five times the combined slow and signal lookback for
+MACD, and longer budgets for Wilder-smoothed RSI, ATR, and ADX. These are
+warm-up heuristics and retain the indicator library's seed conventions.
+
 ## Development
 
 To contribute to this project:
