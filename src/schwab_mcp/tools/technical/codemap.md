@@ -31,6 +31,9 @@ move helpers.
   directly because the pinned `pandas_ta_classic` versions do not expose a
   compatible pivot-point function. Volatility tools use pandas/numpy math for
   domain-specific statistics and compact summaries.
+- `vwap()` weights HLC3 by bar volume, preserves zero-volume positions in
+  rolling windows, and uses Eastern regular sessions for cumulative intraday
+  VWAP. It flags values that lack complete history from the open.
 
 ## Flow
 

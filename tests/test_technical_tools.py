@@ -137,29 +137,6 @@ def _patch_atr(monkeypatch: pytest.MonkeyPatch, frame: pd.DataFrame, metadata: d
     )
 
 
-def _patch_vwap(monkeypatch: pytest.MonkeyPatch, frame: pd.DataFrame, metadata: dict[str, Any]) -> None:
-    """Patch VWAP data fetching and calculation for indicator tests."""
-
-    _patch_price_frame(monkeypatch, overlays, frame, metadata)
-
-    def fake_vwap(
-        high: pd.Series,
-        low: pd.Series,
-        close: pd.Series,
-        volume: pd.Series,
-        *,
-        length: int | None = None,
-    ) -> pd.Series:
-        """Return deterministic VWAP values for the supplied index."""
-        return pd.Series([100.0 + idx for idx in range(len(close))], index=close.index)
-
-    monkeypatch.setattr(
-        overlays,
-        "pandas_ta",
-        SimpleNamespace(vwap=fake_vwap, pivot_points=None, bbands=None),
-    )
-
-
 @pytest.fixture
 def dummy_ctx() -> SchwabContext:
     ctx = SimpleNamespace()
@@ -330,13 +307,17 @@ def test_stoch_returns_expected_values(monkeypatch, dummy_ctx, ohlcv_data):
 def test_vwap_returns_series(monkeypatch, dummy_ctx, ohlcv_data):
     """Return VWAP values for the requested number of points."""
     frame, metadata = ohlcv_data
-    _patch_vwap(monkeypatch, frame, metadata)
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
 
     result = run_tool(overlays.vwap(dummy_ctx, "HOOD", length=5, points=2))
 
     values = result["values"]
     assert len(values) == 2
-    assert values[-1]["vwap"] == pytest.approx(100.0 + len(frame) - 1)
+    recent = frame.tail(5)
+    typical = (recent["high"] + recent["low"] + recent["close"]) / 3
+    assert values[-1]["vwap"] == pytest.approx((typical * recent["volume"]).sum() / recent["volume"].sum())
+    assert result["mode"] == "rolling"
+    assert result["price_basis"] == "hlc3"
 
 
 def test_vwap_requires_positive_volume(monkeypatch, dummy_ctx, ohlcv_data):
@@ -344,21 +325,98 @@ def test_vwap_requires_positive_volume(monkeypatch, dummy_ctx, ohlcv_data):
     frame = frame.copy()
     frame["volume"] = 0
 
-    async def fake_fetch(ctx, symbol, **kwargs):
-        return frame, metadata
-
-    def unexpected_vwap(*args, **kwargs):  # pragma: no cover - should not run
-        raise AssertionError("vwap calculation should not be invoked")
-
-    monkeypatch.setattr(overlays, "fetch_price_frame", fake_fetch)
-    monkeypatch.setattr(
-        overlays,
-        "pandas_ta",
-        SimpleNamespace(vwap=unexpected_vwap, pivot_points=None, bbands=None),
-    )
-
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
     with pytest.raises(ValueError, match="no positive volume"):
         run(overlays.vwap(dummy_ctx, "HOOD", length=5))
+
+
+def _vwap_frame(
+    times: list[str], prices: list[float], volumes: list[float], interval: str
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    frame = pd.DataFrame(
+        {"high": prices, "low": prices, "close": prices, "volume": volumes}, index=pd.to_datetime(times, utc=True)
+    )
+    return frame, {"symbol": "HOOD", "interval": interval, "start": None, "end": None, "candles_returned": len(frame)}
+
+
+def test_vwap_length_counts_zero_volume_bars_in_rolling_windows(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    frame, metadata = _vwap_frame([f"2024-03-{day:02d}" for day in range(11, 15)], [10, 20, 30, 40], [1, 0, 3, 2], "1d")
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
+
+    two = run_tool(overlays.vwap(dummy_ctx, "HOOD", length=2, points=5))
+    three = run_tool(overlays.vwap(dummy_ctx, "HOOD", length=3, points=5))
+
+    assert [row["vwap"] for row in two["values"]] == [10, 30, 34]
+    assert [row["vwap"] for row in three["values"]] == [25, 34]
+    assert three["values"][0]["timestamp"] == "2024-03-13T00:00:00+00:00"
+
+
+def test_vwap_incomplete_or_zero_weight_windows_are_omitted(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    frame, metadata = _vwap_frame(
+        [f"2024-03-{day:02d}" for day in range(11, 17)],
+        [10, 20, 30, float("nan"), 50, 60],
+        [0, 0, 1, float("nan"), 1, 1],
+        "1d",
+    )
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
+    result = run_tool(overlays.vwap(dummy_ctx, "HOOD", length=2, points=5))
+
+    assert [row["vwap"] for row in result["values"]] == [30, 55]
+    assert result["history"]["returned_points"] == 2
+    assert result["history"]["warnings"]
+
+
+def test_session_vwap_resets_at_eastern_open_across_daylight_saving(
+    monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext
+) -> None:
+    frame, metadata = _vwap_frame(
+        [
+            "2024-03-08T14:30:00Z",
+            "2024-03-08T14:35:00Z",
+            "2024-03-08T21:00:00Z",
+            "2024-03-11T13:25:00Z",
+            "2024-03-11T13:30:00Z",
+            "2024-03-11T13:35:00Z",
+        ],
+        [10, 30, 1000, 1000, 50, 70],
+        [1, 3, 9, 9, 1, 3],
+        "5m",
+    )
+
+    async def fake_fetch(ctx: SchwabContext, symbol: str, **kwargs: Any) -> tuple[pd.DataFrame, dict[str, Any]]:
+        assert kwargs["extended_hours"] is False
+        assert kwargs["bars"] == 78 + 4 - 1
+        return frame, metadata
+
+    monkeypatch.setattr(overlays, "fetch_price_frame", fake_fetch)
+    result = run_tool(overlays.vwap(dummy_ctx, "HOOD", interval="5m", points=4))
+
+    assert [row["vwap"] for row in result["values"]] == [10, 25, 50, 65]
+    assert all(row["complete_from_open"] for row in result["values"])
+    assert result["mode"] == "session"
+    assert result["anchor"] == "session_open"
+    assert result["session_timezone"] == "America/New_York"
+    assert result["session"] == "us_equity_regular"
+    assert result["values"][-2]["timestamp"] == "2024-03-11T13:30:00+00:00"
+
+
+def test_session_vwap_reports_missing_open_and_gaps(monkeypatch: pytest.MonkeyPatch, dummy_ctx: SchwabContext) -> None:
+    frame, metadata = _vwap_frame(
+        ["2024-03-11T13:30:00Z", "2024-03-11T13:40:00Z", "2024-03-12T13:35:00Z"],
+        [10, 30, 50],
+        [1, 3, 2],
+        "5m",
+    )
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
+    result = run_tool(overlays.vwap(dummy_ctx, "HOOD", interval="5m"))
+
+    assert [row["vwap"] for row in result["values"]] == [10, 25, 50]
+    assert [row["complete_from_open"] for row in result["values"]] == [True, False, False]
+    assert any("partial values" in warning for warning in result["history"]["warnings"])
 
 
 def test_pivot_points_returns_levels(monkeypatch, dummy_ctx, ohlcv_data):
@@ -812,13 +870,13 @@ def test_atr_defaults_to_default_points_not_length(monkeypatch, dummy_ctx, ohlcv
 def test_vwap_defaults_to_default_points_not_length(monkeypatch, dummy_ctx, ohlcv_data):
     """Use the default point limit instead of the VWAP length."""
     frame, metadata = ohlcv_data
-    _patch_vwap(monkeypatch, frame, metadata)
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
 
-    result = run_tool(overlays.vwap(dummy_ctx, "HOOD", length=5))
+    result = run_tool(overlays.vwap(dummy_ctx, "HOOD", length=3))
 
     values = result["values"]
     assert len(values) == base.DEFAULT_POINTS
-    assert values[-1]["vwap"] == pytest.approx(100.0 + len(frame) - 1)
+    assert result["history"]["requested_points"] == base.DEFAULT_POINTS
 
 
 def test_pivot_points_defaults_to_default_points_not_lookback(monkeypatch, dummy_ctx, ohlcv_data):
@@ -1231,46 +1289,19 @@ def test_vwap_rejects_non_positive_length(monkeypatch, dummy_ctx, ohlcv_data):
         run(overlays.vwap(dummy_ctx, "HOOD", length=0))
 
 
-def test_vwap_raises_when_pandas_ta_returns_none(monkeypatch, dummy_ctx, ohlcv_data):
+def test_vwap_without_length_on_daily_bars_returns_per_bar_hlc3(monkeypatch, dummy_ctx, ohlcv_data):
     frame, metadata = ohlcv_data
-
-    async def fake_fetch(ctx, symbol, **kwargs):
-        return frame, metadata
-
-    monkeypatch.setattr(overlays, "fetch_price_frame", fake_fetch)
-    monkeypatch.setattr(
-        overlays,
-        "pandas_ta",
-        SimpleNamespace(
-            vwap=lambda *args, **kwargs: None,
-            pivot_points=None,
-            bbands=None,
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="returned no values"):
-        run(overlays.vwap(dummy_ctx, "HOOD"))
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
+    result = run_tool(overlays.vwap(dummy_ctx, "HOOD"))
+    assert result["mode"] == "bar"
+    assert result["values"][-1]["vwap"] == pytest.approx((15 + 13 + 15) / 3)
 
 
-def test_vwap_raises_when_result_all_nan(monkeypatch, dummy_ctx, ohlcv_data):
+def test_vwap_raises_when_rolling_length_exceeds_history(monkeypatch, dummy_ctx, ohlcv_data):
     frame, metadata = ohlcv_data
-
-    async def fake_fetch(ctx, symbol, **kwargs):
-        return frame, metadata
-
-    monkeypatch.setattr(overlays, "fetch_price_frame", fake_fetch)
-    monkeypatch.setattr(
-        overlays,
-        "pandas_ta",
-        SimpleNamespace(
-            vwap=lambda high, low, close, volume, **kw: pd.Series([float("nan")] * len(close), index=close.index),
-            pivot_points=None,
-            bbands=None,
-        ),
-    )
-
+    _patch_price_frame(monkeypatch, overlays, frame, metadata)
     with pytest.raises(ValueError, match="Not enough price history"):
-        run(overlays.vwap(dummy_ctx, "HOOD"))
+        run(overlays.vwap(dummy_ctx, "HOOD", length=len(frame) + 1))
 
 
 def test_bollinger_bands_rejects_length_lte_one(dummy_ctx):

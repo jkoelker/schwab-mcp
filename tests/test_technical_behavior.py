@@ -8,7 +8,7 @@ import httpx
 import pytest
 from conftest import make_ctx, run
 
-from schwab_mcp.tools.technical import moving_average, trend
+from schwab_mcp.tools.technical import moving_average, overlays, trend
 
 
 def test_moving_average_normalizes_candles_and_returns_real_indicator_values() -> None:
@@ -178,6 +178,28 @@ class _RangeHistoryClient:
     get_price_history_every_day = _fetch
     get_price_history_every_minute = _fetch
     get_price_history_every_week = _fetch
+
+
+def test_rolling_vwap_keeps_empty_candle_positions_through_the_fetcher() -> None:
+    candles = []
+    for day, price in enumerate((10, 20, None, 40, 50), start=11):
+        timestamp = f"2024-03-{day}T00:00:00+00:00"
+        row = _candle(timestamp, price if price is not None else 0)
+        if price is None:
+            del row["close"]
+        else:
+            row.update(high=price, low=price, volume=1)
+        candles.append(row)
+    result = run(
+        overlays.vwap(
+            make_ctx(_RangeHistoryClient(candles)), "MSFT", length=2, points=5, end="2024-03-16T01:00:00+00:00"
+        )
+    )
+
+    assert isinstance(result, dict)
+    assert result["candles"] == 5
+    assert result["history"]["usable_bars"] == 4
+    assert [row["vwap"] for row in result["values"]] == [15, 45]
 
 
 def test_moving_average_widens_daily_history_for_requested_points() -> None:

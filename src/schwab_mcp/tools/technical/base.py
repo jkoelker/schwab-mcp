@@ -188,7 +188,9 @@ def _clip_candles(
     return frame.loc[frame.index < cutoff]
 
 
-def _candles_to_dataframe(candles: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
+def _candles_to_dataframe(
+    candles: Iterable[Mapping[str, Any]], *, preserve_empty_candles: bool = False
+) -> pd.DataFrame:
     frame = pd.DataFrame.from_records(candles)
     if frame.empty:
         return frame
@@ -207,7 +209,8 @@ def _candles_to_dataframe(candles: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
             .replace([float("inf"), float("-inf")], float("nan"))
         )
 
-    return frame.sort_index().dropna(how="all")
+    frame = frame.sort_index()
+    return frame if preserve_empty_candles else frame.dropna(how="all")
 
 
 def ensure_columns(frame: pd.DataFrame, columns: Iterable[str]) -> None:
@@ -440,8 +443,10 @@ async def fetch_price_frame(
     start: str | None = None,
     end: str | None = None,
     bars: int | None = None,
+    extended_hours: bool | None = None,
     minimum_bars: int | None = None,
     required_columns: tuple[str, ...] = (),
+    preserve_empty_candles: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fetch candles, widening only automatic ranges that miss a usable-bar target."""
     interval_key = normalize_interval(interval)
@@ -462,6 +467,7 @@ async def fetch_price_frame(
         starts = iter((explicit_start,))
 
     fetcher = getattr(ctx.price_history, config.method_name)
+    session_kwargs: dict[str, Any] = {} if extended_hours is None else {"need_extended_hours_data": extended_hours}
     best_frame = pd.DataFrame()
     best_start = explicit_start
     best_symbol = symbol
@@ -474,11 +480,16 @@ async def fetch_price_frame(
             symbol,
             start_datetime=start_dt,
             end_datetime=data_end if automatic else end_dt,
+            **session_kwargs,
         )
         if not isinstance(response, Mapping):
             raise TypeError("Unexpected response type for price history payload")
 
-        frame = _candles_to_dataframe(response.get("candles", [])) if not response.get("empty") else pd.DataFrame()
+        frame = (
+            _candles_to_dataframe(response.get("candles", []), preserve_empty_candles=preserve_empty_candles)
+            if not response.get("empty")
+            else pd.DataFrame()
+        )
         frame = _clip_candles(frame, start_dt, data_end, config, automatic=automatic)
         usable_count = len(usable_price_rows(frame, required_columns)) if not frame.empty else 0
         if usable_count <= best_count:
