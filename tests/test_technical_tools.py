@@ -772,6 +772,27 @@ def test_expected_move_uses_provided_premiums(monkeypatch, dummy_ctx):
     assert result["interval"] == "1d"
 
 
+def test_expected_move_preserves_raw_and_adjusted_units(dummy_ctx: SchwabContext) -> None:
+    result = run_tool(volatility.expected_move(dummy_ctx, "HOOD", call_price=5, put_price=5, underlying_price=600))
+
+    assert result["multiplier"] == 0.85
+    assert result["expected_move"] == 10
+    assert result["adjusted_move"] == 8.5
+    assert result["expected_move_percent"] == 0.016667
+    assert result["adjusted_move_percent"] == 0.014167
+    assert result["boundaries"] == {"lower_1x": 591.5, "upper_1x": 608.5, "lower_2x": 583, "upper_2x": 617}
+
+
+def test_expected_move_exposes_heuristic_and_ratio_descriptions_to_mcp() -> None:
+    server = MCPServer(name="expected-move")
+    volatility.register(server, allow_write=False)
+    tool = next(tool for tool in run(server.list_tools()) if tool.name == "expected_move")
+
+    description = " ".join((tool.description or "").split())
+    assert "no calibrated coverage probability" in description
+    assert "0.02 means 2%" in description
+
+
 def test_expected_move_honors_custom_multiplier(monkeypatch, dummy_ctx):
     async def fail_call(*args, **kwargs):  # pragma: no cover - should not run
         raise AssertionError("option chain should not be fetched")
